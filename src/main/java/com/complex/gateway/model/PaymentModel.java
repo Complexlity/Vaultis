@@ -27,6 +27,7 @@ public class PaymentModel {
     }
 
     public static final String DEFAULT_CURRENCY = "USD";
+    public static final String DEFAULT_CARD_BRAND = "VISA";
  
     public class Payment {
         @Id
@@ -70,8 +71,9 @@ public class PaymentModel {
         }
 
         public Payment(String orderId, String customerId, long amount,
-                   String cardLast4, String cardBrand) {
-        this(orderId, customerId, amount, DEFAULT_CURRENCY, cardLast4, cardBrand);
+                   String cardLast4) {
+            this(orderId, customerId, amount, DEFAULT_CURRENCY, cardLast4, DEFAULT_CARD_BRAND);
+        
     }
 
         
@@ -82,7 +84,7 @@ public class PaymentModel {
         this.amount = amount;
         this.currency = DEFAULT_CURRENCY;
         this.cardLast4 = cardLast4;
-        this.cardBrand = cardBrand;
+        this.cardBrand = DEFAULT_CARD_BRAND;
         this.status = PaymentStatus.PENDING;
         }
 
