@@ -20,16 +20,14 @@ import jakarta.persistence.Version;
             @Index(name = "idx_payment_customer", columnList = "customerId")
 })
 
-
 public class PaymentModel {
-    enum PaymentStatus {
-        PENDING, AUTHORIZED, CAPTURED, REFUNDED, VOIDED, DECLINED
-    }
-
-    public static final String DEFAULT_CURRENCY = "USD";
-    public static final String DEFAULT_CARD_BRAND = "VISA";
- 
-    public class Payment {
+        enum PaymentStatus {
+            PENDING, AUTHORIZED, CAPTURED, REFUNDED, VOIDED, DECLINED
+        }
+    
+        public static final String DEFAULT_CURRENCY = "USD";
+        public static final String DEFAULT_CARD_BRAND = "VISA";
+     
         @Id
         @Column(length = 40)
         private String id;
@@ -67,17 +65,17 @@ public class PaymentModel {
         @Column (nullable = false)
         private Instant updatedAt;
 
-        protected Payment() {
+        protected PaymentModel() {
         }
 
-        public Payment(String orderId, String customerId, long amount,
+        public PaymentModel(String orderId, String customerId, long amount,
                    String cardLast4) {
             this(orderId, customerId, amount, DEFAULT_CURRENCY, cardLast4, DEFAULT_CARD_BRAND);
         
     }
 
         
-        public Payment(String orderId, String customerId, long amount, String cardLast4, String cardBrand, String currency){
+        public PaymentModel(String orderId, String customerId, long amount, String cardLast4, String cardBrand, String currency){
             this.id = "pay_" + UUID.randomUUID().toString().replace("-", "").substring(0, 12);
         this.orderId = orderId;
         this.customerId = customerId;
@@ -113,4 +111,3 @@ public class PaymentModel {
 
 
     }
-}
