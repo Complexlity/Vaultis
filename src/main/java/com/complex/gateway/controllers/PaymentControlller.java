@@ -23,15 +23,15 @@ public class PaymentControlller {
         return "You got payments";
     }
 
-    // @PostMapping("/payments")
-    // public ResponseEntity<String> postPayments(@Valid @RequestBody CardPaymentRequest request) {
-    //     return ResponseEntity.ok("Payment is valid");
-    // }
-    
-    @PostMapping ("/payments")
-    public String helloWorld() {
-        return "Hello world";
+    @PostMapping("/payments")
+    public ResponseEntity<String> postPayments(@Valid @RequestBody CardPaymentRequest request) {
+        return ResponseEntity.ok("Payment is valid");
     }
+    
+    // @PostMapping ("/payments")
+    // public String helloWorld() {
+    //     return "Hello world";
+    // }
 }
 
   record CardPaymentRequest(
