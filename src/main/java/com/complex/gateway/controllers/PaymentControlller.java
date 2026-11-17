@@ -88,7 +88,12 @@ public class PaymentControlller {
                     .body("Order already has a payment: " + request.orderId());
         }
 
-        String response = "Payment created \n " + payment.toString();
+        // Per spec: authorize returns the payment reference, not the entire payment item.
+        String response = """
+                {
+                    "paymentReference": "%s"
+                }
+                """.formatted(payment.getId());
 
         try {
             IdempotencyModel idem = new IdempotencyModel(idempotencyKey, requestHash, payment.getId());

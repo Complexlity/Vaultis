@@ -41,7 +41,7 @@ class PaymentControllerTest {
                     "card": {
                         "number": "4111111111111111",
                         "expMonth": 12,
-                        "expYear": 2025,
+                        "expYear": 2030,
                         "cvv": "123"
                     },
                     "amount": 5000,
@@ -63,9 +63,8 @@ class PaymentControllerTest {
                 .andReturn();
 
         String body = result.getResponse().getContentAsString();
-        assertThat(body).contains("Payment created");
-        assertThat(body).contains("order-001");
-        assertThat(body).contains("customer-001");
+        var saved = paymentRepository.findByOrderId("order-001").orElseThrow();
+        assertThat(body).contains("\"paymentReference\": \"" + saved.getId() + "\"");
 
         MvcResult duplicate = mockMvc.perform(post("/api/payments")
                         .contentType(MediaType.APPLICATION_JSON)
@@ -98,7 +97,8 @@ class PaymentControllerTest {
                 .andReturn();
 
         String body = result.getResponse().getContentAsString();
-        assertThat(body).contains("Payment created");
+        var saved = paymentRepository.findByOrderId("order-001").orElseThrow();
+        assertThat(body).contains("\"paymentReference\": \"" + saved.getId() + "\"");
 
         // Only one payment should exist.
         assertThat(paymentRepository.findAll()).hasSize(1);
@@ -122,7 +122,7 @@ class PaymentControllerTest {
                     "card": {
                         "number": "4111111111111111",
                         "expMonth": 12,
-                        "expYear": 2025,
+                        "expYear": 2030,
                         "cvv": "123"
                     },
                     "amount": 9999,
@@ -175,7 +175,7 @@ class PaymentControllerTest {
                     "card": {
                         "number": "",
                         "expMonth": 12,
-                        "expYear": 2025,
+                        "expYear": 2030,
                         "cvv": "123"
                     },
                     "amount": 5000,
@@ -201,7 +201,7 @@ class PaymentControllerTest {
                     "card": {
                         "number": "4111111111111111",
                         "expMonth": 13,
-                        "expYear": 2025,
+                        "expYear": 2030,
                         "cvv": "123"
                     },
                     "amount": 5000,
@@ -223,7 +223,7 @@ class PaymentControllerTest {
                     "card": {
                         "number": "4111111111111111",
                         "expMonth": 12,
-                        "expYear": 2025,
+                        "expYear": 2030,
                         "cvv": "12345"
                     },
                     "amount": 5000,
@@ -245,7 +245,7 @@ class PaymentControllerTest {
                     "card": {
                         "number": "4111111111111111",
                         "expMonth": 12,
-                        "expYear": 2025,
+                        "expYear": 2030,
                         "cvv": "123"
                     },
                     "amount": "not-a-number",
@@ -277,7 +277,7 @@ class PaymentControllerTest {
                                     "card": {
                                         "number": "4111111111111111",
                                         "expMonth": 12,
-                                        "expYear": 2025,
+                                        "expYear": 2030,
                                         "cvv": "123"
                                     },
                                     "amount": 5000,
