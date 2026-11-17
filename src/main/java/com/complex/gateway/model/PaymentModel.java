@@ -33,7 +33,7 @@ import jakarta.persistence.Version;
         @Column(length = 40)
         private String id;
 
-        @Column(nullable = false)
+        @Column(nullable = false, unique = true)
         private String orderId;
 
         @Column(nullable = false, length = 3)

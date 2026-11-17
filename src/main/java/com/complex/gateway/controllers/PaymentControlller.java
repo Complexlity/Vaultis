@@ -71,8 +71,20 @@ public class PaymentControlller {
             return ResponseEntity.status(statusCode).body(stored.getResponseBody());
         }
 
+        // Enforce one payment per orderId
+        if (paymentRepository.existsByOrderId(request.orderId())) {
+            return ResponseEntity.status(HttpStatus.CONFLICT)
+                    .body("Order already has a payment: " + request.orderId());
+        }
+
         PaymentModel payment = new PaymentModel(request.orderId(), request.customerId(), request.amount(), last4);
-        paymentRepository.save(payment);
+        try {
+            paymentRepository.save(payment);
+        } catch (DataIntegrityViolationException e) {
+            // Race: a concurrent request inserted the same orderId
+            return ResponseEntity.status(HttpStatus.CONFLICT)
+                    .body("Order already has a payment: " + request.orderId());
+        }
 
         String response = "Payment created \n " + payment.toString();
 
