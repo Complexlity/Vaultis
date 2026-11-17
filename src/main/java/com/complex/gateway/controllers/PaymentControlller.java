@@ -1,13 +1,22 @@
 package com.complex.gateway.controllers;
 
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
+import java.util.UUID;
+
+import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestBody;
+import org.springframework.web.bind.annotation.RequestHeader;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RestController;
 
+import com.complex.gateway.model.IdempotencyModel;
 import com.complex.gateway.model.PaymentModel;
+import com.complex.gateway.repository.IdempotencyRepository;
 import com.complex.gateway.repository.PaymentRepository;
 
 import jakarta.validation.Valid;
@@ -15,28 +24,55 @@ import jakarta.validation.constraints.NotBlank;
 import jakarta.validation.constraints.NotNull;
 import jakarta.validation.constraints.Size;
 
-
 @RestController 
 @RequestMapping("/api")
 public class PaymentControlller {
     
     private final PaymentRepository paymentRepository;
+    private final IdempotencyRepository idempotencyRepository;
     
-
-    public PaymentControlller(PaymentRepository paymentRepository) {
+    public PaymentControlller(PaymentRepository paymentRepository, IdempotencyRepository idempotencyRepository) {
         this.paymentRepository = paymentRepository;
+        this.idempotencyRepository = idempotencyRepository;
     }
 
     @PostMapping("/payments")
-    public ResponseEntity<String> postPayments(@Valid @RequestBody CardPaymentRequest request) {
+    public ResponseEntity<String> postPayments(
+            @Valid @RequestBody CardPaymentRequest request,
+            @RequestHeader(value = "Idempotency-Key", required = false) String idempotencyKey) {
+        
+        //temporary for testing
+        if (idempotencyKey == null || idempotencyKey.isBlank()) {
+            idempotencyKey = generateTempIdempotencyKey();
+        }
+
         String cardNumber = request.cardNumber();
         String last4 = cardNumber.substring(cardNumber.length() - 4);
 
+        String requestHash = computeRequestHash(request);
+
+        var existing = idempotencyRepository.findById(idempotencyKey);
+        if (existing.isPresent()) {
+            IdempotencyModel stored = existing.get();
+            if (!stored.getRequestHash().equals(requestHash)) {
+                return ResponseEntity.status(HttpStatus.CONFLICT)
+                        .body("Idempotency key reused with a different request body");
+            }
+            int statusCode = stored.getStatusCode() != null ? stored.getStatusCode() : 200;
+            return ResponseEntity.status(statusCode).body(stored.getResponseBody());
+        }
 
         PaymentModel payment = new PaymentModel(request.orderId(), request.customerId(), request.amount(), last4);
-        //Save item to payment table
         paymentRepository.save(payment);
+
         String response = "Payment created \n " + payment.toString();
+
+        // Cache the idempotency record so retries replay this response
+        IdempotencyModel idem = new IdempotencyModel(idempotencyKey, requestHash, payment.getId());
+        idem.setResponseBody(response);
+        idem.setStatusCode(HttpStatus.OK.value());
+        idempotencyRepository.save(idem);
+
         return ResponseEntity.ok(response);
     }
     
@@ -45,15 +81,33 @@ public class PaymentControlller {
         Iterable<PaymentModel> payments = paymentRepository.findAll();
         return ResponseEntity.<Iterable<PaymentModel>>ok(payments);
     }
-        
-    // @PostMapping ("/payments")
-    // public String helloWorld() {
-    //     return "Hello world";
-    // }
-}
 
-record CardPaymentRequest(
-    
+    private String generateTempIdempotencyKey() {
+        return UUID.randomUUID().toString();
+    }
+
+    private String computeRequestHash(CardPaymentRequest request) {
+        String input = request.cardNumber() + "|" + request.amount() + "|"
+                + request.orderId() + "|" + request.customerId();
+        try {
+            MessageDigest digest = MessageDigest.getInstance("SHA-256");
+            byte[] hash = digest.digest(input.getBytes(StandardCharsets.UTF_8));
+            StringBuilder hexString = new StringBuilder();
+            for (byte b : hash) {
+                String hex = Integer.toHexString(0xff & b);
+                if (hex.length() == 1) {
+                    hexString.append('0');
+                }
+                hexString.append(hex);
+            }
+            return hexString.toString();
+        } catch (NoSuchAlgorithmException e) {
+            throw new RuntimeException("SHA-256 algorithm not available", e);
+        }
+    }
+
+    record CardPaymentRequest(
+        
         @NotBlank(message = "Card Number is required")
     //TODO: use an actual card validator
     @Size(min = 5, max = 20, message= "Must be a valid card number. 5 to 20 char length")
@@ -66,8 +120,13 @@ record CardPaymentRequest(
     String orderId,
 
     @NotBlank (message = "customerId is missing")
-    String customerId
-) {}
+        String customerId
+    
+    // @Valid @NotNull CardDetails card
+    // @Valid @NotNull IdempotencyKey idemkey
+
+    ) {}
 
 
-// Accept card details, amount, `order_id`, `customer_id`. Return payment reference.
+    // Accept card details, amount, `order_id`, `customer_id`. Return payment reference.
+}
