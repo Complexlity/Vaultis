@@ -33,5 +33,6 @@ build/
 .vscode/
 README.md
 server.log
-*.db 
+*.db
+/data 
 .DS_Store
