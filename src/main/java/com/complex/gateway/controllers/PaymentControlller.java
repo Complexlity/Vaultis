@@ -159,11 +159,12 @@ public class PaymentControlller {
 
     ) {}
 
+    //Only visa is support hence cvv size only 3 (Amex is unsupported and uses 4)
     public record CardDetails(
     @NotBlank String number,
     @Min(1) @Max(12) int expMonth,
     @Min(2026) int expYear,
-    @NotBlank @Size(min = 3, max = 4) String cvv
+    @NotBlank @Size(min = 3, max =3) String cvv
 ) {}
 
     // Accept card details, amount, `order_id`, `customer_id`. Return payment reference.
