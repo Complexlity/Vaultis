@@ -22,6 +22,8 @@ import com.complex.gateway.repository.IdempotencyRepository;
 import com.complex.gateway.repository.PaymentRepository;
 
 import jakarta.validation.Valid;
+import jakarta.validation.constraints.Max;
+import jakarta.validation.constraints.Min;
 import jakarta.validation.constraints.NotBlank;
 import jakarta.validation.constraints.NotNull;
 import jakarta.validation.constraints.Size;
@@ -54,7 +56,7 @@ public class PaymentControlller {
         }
 
 
-        String cardNumber = request.cardNumber();
+        String cardNumber = request.card().number();
         String last4 = cardNumber.substring(cardNumber.length() - 4);
 
         String requestHash = computeRequestHash(request);
@@ -123,7 +125,7 @@ public class PaymentControlller {
     }
 
     private String computeRequestHash(CardPaymentRequest request) {
-        String input = request.cardNumber() + "|" + request.amount() + "|"
+        String input = request.card().number() + "|" + request.amount() + "|"
                 + request.orderId() + "|" + request.customerId();
         try {
             MessageDigest digest = MessageDigest.getInstance("SHA-256");
@@ -143,26 +145,26 @@ public class PaymentControlller {
     }
 
     record CardPaymentRequest(
-        
-        @NotBlank(message = "Card Number is required")
-    //TODO: use an actual card validator
-    @Size(min = 5, max = 20, message= "Must be a valid card number. 5 to 20 char length")
-    String cardNumber,
 
-    @NotNull (message = "Payment amount is required")
-    Integer amount,
+        @Valid @NotNull CardDetails card,
 
-    @NotBlank(message = "order Id is required")
-    String orderId,
+        @NotNull (message = "Payment amount is required")
+        Integer amount,
 
-    @NotBlank (message = "customerId is missing")
+        @NotBlank(message = "order Id is required")
+        String orderId,
+
+        @NotBlank (message = "customerId is missing")
         String customerId
-    
-    // @Valid @NotNull CardDetails card
-    // @Valid @NotNull IdempotencyKey idemkey
 
     ) {}
 
+    public record CardDetails(
+    @NotBlank String number,
+    @Min(1) @Max(12) int expMonth,
+    @Min(2026) int expYear,
+    @NotBlank @Size(min = 3, max = 4) String cvv
+) {}
 
     // Accept card details, amount, `order_id`, `customer_id`. Return payment reference.
 }

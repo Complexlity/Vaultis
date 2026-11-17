@@ -35,16 +35,25 @@ class PaymentControllerTest {
         idempotencyRepository.deleteAll();
     }
 
-    @Test
-    void createPayment_happyPath_returnsCreatedPaymentAndPersists() throws Exception {
-        String json = """
+    private String happyJson() {
+        return """
                 {
-                    "cardNumber": "4111111111111111",
+                    "card": {
+                        "number": "4111111111111111",
+                        "expMonth": 12,
+                        "expYear": 2025,
+                        "cvv": "123"
+                    },
                     "amount": 5000,
                     "orderId": "order-001",
                     "customerId": "customer-001"
                 }
                 """;
+    }
+
+    @Test
+    void createPayment_happyPath_returnsCreatedPaymentAndPersists() throws Exception {
+        String json = happyJson();
 
         MvcResult result = mockMvc.perform(post("/api/payments")
                         .contentType(MediaType.APPLICATION_JSON)
@@ -73,14 +82,7 @@ class PaymentControllerTest {
     @Test
     void createPayment_idempotentReplay_returnsStoredResponse() throws Exception {
         String key = "idem-key-replay";
-        String json = """
-                {
-                    "cardNumber": "4111111111111111",
-                    "amount": 5000,
-                    "orderId": "order-001",
-                    "customerId": "customer-001"
-                }
-                """;
+        String json = happyJson();
 
         mockMvc.perform(post("/api/payments")
                         .contentType(MediaType.APPLICATION_JSON)
@@ -105,14 +107,7 @@ class PaymentControllerTest {
     @Test
     void createPayment_idempotencyConflict_differentBody_returns409() throws Exception {
         String key = "idem-key-conflict";
-        String json = """
-                {
-                    "cardNumber": "4111111111111111",
-                    "amount": 5000,
-                    "orderId": "order-001",
-                    "customerId": "customer-001"
-                }
-                """;
+        String json = happyJson();
 
         // First request stores an idempotency record.
         mockMvc.perform(post("/api/payments")
@@ -124,7 +119,12 @@ class PaymentControllerTest {
         // Second request with same key but different body -> conflict.
         String differentJson = """
                 {
-                    "cardNumber": "4111111111111111",
+                    "card": {
+                        "number": "4111111111111111",
+                        "expMonth": 12,
+                        "expYear": 2025,
+                        "cvv": "123"
+                    },
                     "amount": 9999,
                     "orderId": "order-001",
                     "customerId": "customer-001"
@@ -144,14 +144,7 @@ class PaymentControllerTest {
 
     @Test
     void createPayment_duplicateOrderId_differentIdempotencyKey_returns409() throws Exception {
-        String json = """
-                {
-                    "cardNumber": "4111111111111111",
-                    "amount": 5000,
-                    "orderId": "order-001",
-                    "customerId": "customer-001"
-                }
-                """;
+        String json = happyJson();
 
         // First payment for order-001.
         mockMvc.perform(post("/api/payments")
@@ -179,7 +172,12 @@ class PaymentControllerTest {
     void createPayment_missingRequiredFields_returns400() throws Exception {
         String json = """
                 {
-                    "cardNumber": "",
+                    "card": {
+                        "number": "",
+                        "expMonth": 12,
+                        "expYear": 2025,
+                        "cvv": "123"
+                    },
                     "amount": 5000,
                     "orderId": "",
                     "customerId": ""
@@ -197,12 +195,39 @@ class PaymentControllerTest {
     }
 
     @Test
-    void createPayment_cardNumberTooShort_returns400() throws Exception {
+    void createPayment_invalidExpiryMonth_returns400() throws Exception {
         String json = """
                 {
-                    "cardNumber": "123",
+                    "card": {
+                        "number": "4111111111111111",
+                        "expMonth": 13,
+                        "expYear": 2025,
+                        "cvv": "123"
+                    },
                     "amount": 5000,
                     "orderId": "order-003",
+                    "customerId": "customer-001"
+                }
+                """;
+
+        mockMvc.perform(post("/api/payments")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(json))
+                .andExpect(status().isBadRequest());
+    }
+
+    @Test
+    void createPayment_invalidCvv_returns400() throws Exception {
+        String json = """
+                {
+                    "card": {
+                        "number": "4111111111111111",
+                        "expMonth": 12,
+                        "expYear": 2025,
+                        "cvv": "12345"
+                    },
+                    "amount": 5000,
+                    "orderId": "order-007",
                     "customerId": "customer-001"
                 }
                 """;
@@ -217,7 +242,12 @@ class PaymentControllerTest {
     void createPayment_amountNotANumber_returns400() throws Exception {
         String json = """
                 {
-                    "cardNumber": "4111111111111111",
+                    "card": {
+                        "number": "4111111111111111",
+                        "expMonth": 12,
+                        "expYear": 2025,
+                        "cvv": "123"
+                    },
                     "amount": "not-a-number",
                     "orderId": "order-004",
                     "customerId": "customer-001"
@@ -244,7 +274,12 @@ class PaymentControllerTest {
                         .contentType(MediaType.APPLICATION_JSON)
                         .content("""
                                 {
-                                    "cardNumber": "4111111111111111",
+                                    "card": {
+                                        "number": "4111111111111111",
+                                        "expMonth": 12,
+                                        "expYear": 2025,
+                                        "cvv": "123"
+                                    },
                                     "amount": 5000,
                                     "orderId": "order-005",
                                     "customerId": "customer-001"
@@ -257,7 +292,12 @@ class PaymentControllerTest {
                         .contentType(MediaType.APPLICATION_JSON)
                         .content("""
                                 {
-                                    "cardNumber": "4111111111111111",
+                                    "card": {
+                                        "number": "4111111111111111",
+                                        "expMonth": 12,
+                                        "expYear": 2026,
+                                        "cvv": "456"
+                                    },
                                     "amount": 7500,
                                     "orderId": "order-006",
                                     "customerId": "customer-002"
