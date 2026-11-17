@@ -5,8 +5,10 @@ import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.util.UUID;
 
+import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
+import org.springframework.transaction.annotation.Transactional;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestBody;
@@ -37,6 +39,7 @@ public class PaymentControlller {
     }
 
     @PostMapping("/payments")
+    @Transactional
     public ResponseEntity<String> postPayments(
             @Valid @RequestBody CardPaymentRequest request,
             @RequestHeader(value = "Idempotency-Key", required = false) String idempotencyKey) {
@@ -44,7 +47,12 @@ public class PaymentControlller {
         //temporary for testing
         if (idempotencyKey == null || idempotencyKey.isBlank()) {
             idempotencyKey = generateTempIdempotencyKey();
+        } else {
+            System.out.println("Idem key found...");
+            System.out.println("Idempotency Key: " + idempotencyKey);
+
         }
+
 
         String cardNumber = request.cardNumber();
         String last4 = cardNumber.substring(cardNumber.length() - 4);
@@ -59,6 +67,7 @@ public class PaymentControlller {
                         .body("Idempotency key reused with a different request body");
             }
             int statusCode = stored.getStatusCode() != null ? stored.getStatusCode() : 200;
+            System.out.println("Getting stored response....");
             return ResponseEntity.status(statusCode).body(stored.getResponseBody());
         }
 
@@ -67,11 +76,26 @@ public class PaymentControlller {
 
         String response = "Payment created \n " + payment.toString();
 
-        // Cache the idempotency record so retries replay this response
-        IdempotencyModel idem = new IdempotencyModel(idempotencyKey, requestHash, payment.getId());
-        idem.setResponseBody(response);
-        idem.setStatusCode(HttpStatus.OK.value());
-        idempotencyRepository.save(idem);
+        try {
+            IdempotencyModel idem = new IdempotencyModel(idempotencyKey, requestHash, payment.getId());
+            idem.setResponseBody(response);
+            idem.setStatusCode(HttpStatus.OK.value());
+            idempotencyRepository.save(idem);
+        } catch (DataIntegrityViolationException e) {
+            //used to catch race events
+            var winner = idempotencyRepository.findById(idempotencyKey);
+            if (winner.isPresent()) {
+                IdempotencyModel stored = winner.get();
+                if (!stored.getRequestHash().equals(requestHash)) {
+                    return ResponseEntity.status(HttpStatus.CONFLICT)
+                            .body("Idempotency key reused with a different request body");
+                }
+                int statusCode = stored.getStatusCode() != null ? stored.getStatusCode() : 200;
+                return ResponseEntity.status(statusCode).body(stored.getResponseBody());
+            }
+            return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR)
+                    .body("Could not process payment: idempotency conflict");
+        }
 
         return ResponseEntity.ok(response);
     }
