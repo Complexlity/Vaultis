@@ -145,8 +145,7 @@ public class PaymentControlller {
 
         try {
             BankAuthorizationResponse bankResponse = bankClient.authorize(bankRequest, bankIdempotencyKey);
-            payment.setAuthorizationId(bankResponse.getAuthorizationId());
-            payment.setStatus(PaymentModel.PaymentStatus.AUTHORIZED);
+            payment.authorize(bankResponse.getAuthorizationId());
             paymentRepository.save(payment);
 
             String response = """
@@ -162,7 +161,6 @@ public class PaymentControlller {
         } catch (BankException e) {
             if (e.isTransientFailure()) {
                 // Keep payment as PENDING so it can be retried later
-                payment.setStatus(PaymentModel.PaymentStatus.PENDING);
                 paymentRepository.save(payment);
 
                 // Store the 503 so the idempotency key is not lost
@@ -174,7 +172,7 @@ public class PaymentControlller {
                         .body("Bank is temporarily unavailable. Please retry later.");
             }
 
-            payment.setStatus(PaymentModel.PaymentStatus.DECLINED);
+            payment.decline();
             paymentRepository.save(payment);
 
             saveIdempotencyRecord(idempotencyKey, requestHash, payment.getId(),

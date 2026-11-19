@@ -155,16 +155,27 @@ import jakarta.persistence.Version;
             return updatedAt;
         }
 
-        public void setStatus(PaymentStatus status) {
-            this.status = status;
+        public void authorize(String authorizationId) {
+            if (this.status != PaymentStatus.PENDING) {
+                throw new IllegalStateException(
+                        "Cannot authorize payment " + id + " with status " + this.status
+                );
+            }
+            this.authorizationId = authorizationId;
+            this.status = PaymentStatus.AUTHORIZED;
+        }
+
+        public void decline() {
+            if (this.status != PaymentStatus.PENDING) {
+                throw new IllegalStateException(
+                        "Cannot decline payment " + id + " with status " + this.status
+                );
+            }
+            this.status = PaymentStatus.DECLINED;
         }
 
         public String getAuthorizationId() {
             return authorizationId;
-        }
-
-        public void setAuthorizationId(String authorizationId) {
-            this.authorizationId = authorizationId;
         }
 
     }
