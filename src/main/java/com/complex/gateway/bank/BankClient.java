@@ -1,0 +1,76 @@
+package com.complex.gateway.bank;
+
+import org.springframework.http.HttpEntity;
+import org.springframework.http.HttpHeaders;
+import org.springframework.http.HttpMethod;
+import org.springframework.http.HttpStatus;
+import org.springframework.http.MediaType;
+import org.springframework.http.client.SimpleClientHttpRequestFactory;
+import org.springframework.stereotype.Service;
+import org.springframework.web.client.HttpClientErrorException;
+import org.springframework.web.client.HttpServerErrorException;
+import org.springframework.web.client.ResourceAccessException;
+import org.springframework.web.client.RestTemplate;
+
+@Service
+public class BankClient {
+
+    private static final String BANK_AUTH_URL = "http://localhost:8787/api/v1/authorizations";
+    private static final int MAX_RETRIES = 3;
+    private static final long RETRY_DELAY_MILLIS = 1000;
+    private static final int CONNECT_TIMEOUT_MILLIS = 5000;
+    private static final int READ_TIMEOUT_MILLIS = 5000;
+
+    private final RestTemplate restTemplate;
+
+    public BankClient() {
+        SimpleClientHttpRequestFactory factory = new SimpleClientHttpRequestFactory();
+        factory.setConnectTimeout(CONNECT_TIMEOUT_MILLIS);
+        factory.setReadTimeout(READ_TIMEOUT_MILLIS);
+        this.restTemplate = new RestTemplate(factory);
+    }
+
+    public BankAuthorizationResponse authorize(BankAuthorizationRequest request, String idempotencyKey) {
+        int attempt = 0;
+        while (true) {
+            attempt++;
+
+            try {
+                HttpHeaders headers = new HttpHeaders();
+                headers.setContentType(MediaType.APPLICATION_JSON);
+                headers.set("Idempotency-Key", idempotencyKey);
+
+                HttpEntity<BankAuthorizationRequest> entity = new HttpEntity<>(request, headers);
+
+                return restTemplate.exchange(
+                        BANK_AUTH_URL,
+                        HttpMethod.POST,
+                        entity,
+                        BankAuthorizationResponse.class
+                ).getBody();
+
+            } catch (HttpClientErrorException e) {
+                //else if response is 400+. Don't retry because it's an issue from the clien't requswet
+                if (e.getStatusCode() == HttpStatus.BAD_REQUEST || e.getStatusCode() == HttpStatus.PAYMENT_REQUIRED) {
+                    throw new BankException("Bank declined: " + e.getMessage(), false);
+                }
+                throw new BankException("Bank client error: " + e.getMessage(), false);
+
+            } catch (HttpServerErrorException | ResourceAccessException e) {
+                // If response is 500+ then retry
+                if (attempt >= MAX_RETRIES) {
+                    throw new BankException("Bank unavailable after " + MAX_RETRIES + " attempts", true);
+                }
+                sleep(RETRY_DELAY_MILLIS);
+            }
+        }
+    }
+
+    private void sleep(long millis) {
+        try {
+            Thread.sleep(millis);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
+    }
+}
