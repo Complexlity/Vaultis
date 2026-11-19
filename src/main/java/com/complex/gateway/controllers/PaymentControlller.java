@@ -16,6 +16,10 @@ import org.springframework.web.bind.annotation.RequestHeader;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RestController;
 
+import com.complex.gateway.bank.BankAuthorizationRequest;
+import com.complex.gateway.bank.BankAuthorizationResponse;
+import com.complex.gateway.bank.BankClient;
+import com.complex.gateway.bank.BankException;
 import com.complex.gateway.model.IdempotencyModel;
 import com.complex.gateway.model.PaymentModel;
 import com.complex.gateway.repository.IdempotencyRepository;
@@ -34,10 +38,14 @@ public class PaymentControlller {
     
     private final PaymentRepository paymentRepository;
     private final IdempotencyRepository idempotencyRepository;
-    
-    public PaymentControlller(PaymentRepository paymentRepository, IdempotencyRepository idempotencyRepository) {
+    private final BankClient bankClient;
+
+    public PaymentControlller(PaymentRepository paymentRepository,
+                              IdempotencyRepository idempotencyRepository,
+                              BankClient bankClient) {
         this.paymentRepository = paymentRepository;
         this.idempotencyRepository = idempotencyRepository;
+        this.bankClient = bankClient;
     }
 
     @PostMapping("/payments")
@@ -88,7 +96,35 @@ public class PaymentControlller {
                     .body("Order already has a payment: " + request.orderId());
         }
 
-        // Per spec: authorize returns the payment reference, not the entire payment item.
+        // Call the mock bank to authorize the payment.
+        // The bank idempotency key is derived from our payment id so a retry
+        // never asks the bank to authorize the same payment twice.
+        BankAuthorizationRequest bankRequest = new BankAuthorizationRequest(
+                request.card().number(),
+                request.card().cvv(),
+                request.card().expMonth(),
+                request.card().expYear(),
+                request.amount()
+        );
+        String bankIdempotencyKey = "gw-auth-" + payment.getId();
+
+        try {
+            BankAuthorizationResponse bankResponse = bankClient.authorize(bankRequest, bankIdempotencyKey);
+            payment.setAuthorizationId(bankResponse.getAuthorizationId());
+            payment.setStatus(PaymentModel.PaymentStatus.AUTHORIZED);
+            paymentRepository.save(payment);
+        } catch (BankException e) {
+            if (e.isTransientFailure()) {
+                return ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE)
+                        .body("Bank is temporarily unavailable. Please retry later.");
+            }
+            payment.setStatus(PaymentModel.PaymentStatus.DECLINED);
+            paymentRepository.save(payment);
+            return ResponseEntity.status(HttpStatus.BAD_REQUEST)
+                    .body("Bank declined authorization: " + e.getMessage());
+        }
+
+        //return payment reference
         String response = """
                 {
                     "paymentReference": "%s"
