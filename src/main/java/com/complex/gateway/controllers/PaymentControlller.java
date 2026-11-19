@@ -4,6 +4,7 @@ import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.util.UUID;
+import java.util.function.Function;
 
 import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.http.HttpStatus;
@@ -73,28 +74,22 @@ public class PaymentControlller {
         String last4 = cardNumber.substring(cardNumber.length() - 4);
 
         String requestHash = computeRequestHash(request);
+        String replayIdempotencyKey = idempotencyKey;
 
-        // 1. Idempotency: if we already have a record for this key, check if the
-        // payment is still pending (bank call failed before). If so, retry the bank.
-        var existingIdem = idempotencyRepository.findById(idempotencyKey);
-        if (existingIdem.isPresent()) {
-            IdempotencyModel stored = existingIdem.get();
-            if (!stored.getRequestHash().equals(requestHash)) {
-                return ResponseEntity.status(HttpStatus.CONFLICT)
-                        .body("Idempotency key reused with a different request body");
-            }
-
+        // Retry the bank if this key belongs to a payment left pending by a prior failure.
+        ResponseEntity<String> replay = handleIdempotencyReplay(idempotencyKey, requestHash, stored -> {
             var paymentOpt = paymentRepository.findById(stored.getPaymentId());
             if (paymentOpt.isPresent()
                     && paymentOpt.get().getStatus() == PaymentModel.PaymentStatus.PENDING
                     && paymentOpt.get().getAuthorizationId() == null) {
                 // Recovery path: previous bank call failed, try again with same bank idempotency key
-                return attemptBankAuthorization(paymentOpt.get(), request, idempotencyKey, requestHash);
+                    return attemptBankAuthorization(paymentOpt.get(), request, replayIdempotencyKey, requestHash);
             }
 
-            // Payment already resolved - return the stored response
-            int statusCode = stored.getStatusCode() != null ? stored.getStatusCode() : 200;
-            return ResponseEntity.status(statusCode).body(stored.getResponseBody());
+            return storedIdempotencyResponse(stored);
+        });
+        if (replay != null) {
+            return replay;
         }
 
         // 2. Check for existing payment for this orderId
@@ -203,6 +198,27 @@ public class PaymentControlller {
             }
         }
     }
+
+    private ResponseEntity<String> handleIdempotencyReplay(
+            String idempotencyKey,
+            String requestHash,
+            Function<IdempotencyModel, ResponseEntity<String>> replayHandler) {
+        var existingIdem = idempotencyRepository.findById(idempotencyKey);
+        if (existingIdem.isPresent()) {
+            IdempotencyModel stored = existingIdem.get();
+            if (!stored.getRequestHash().equals(requestHash)) {
+                return ResponseEntity.status(HttpStatus.CONFLICT)
+                        .body("Idempotency key reused with a different request body");
+            }
+            return replayHandler.apply(stored);
+        }
+        return null;
+    }
+
+    private ResponseEntity<String> storedIdempotencyResponse(IdempotencyModel stored) {
+        int statusCode = stored.getStatusCode() != null ? stored.getStatusCode() : 200;
+        return ResponseEntity.status(statusCode).body(stored.getResponseBody());
+    }
     
     @GetMapping("/payments")
     public ResponseEntity<Iterable<PaymentModel>> getAllPayments() {
@@ -236,17 +252,10 @@ public class PaymentControlller {
 
         String requestHash = computeCaptureRequestHash(payment);
 
-        // Idempotency check
-        var existingIdem = idempotencyRepository.findById(idempotencyKey);
-        if (existingIdem.isPresent()) {
-            IdempotencyModel stored = existingIdem.get();
-            if (!stored.getRequestHash().equals(requestHash)) {
-                return ResponseEntity.status(HttpStatus.CONFLICT)
-                        .body("Idempotency key reused with a different request body");
-            }
-            // Already resolved - return stored response
-            int statusCode = stored.getStatusCode() != null ? stored.getStatusCode() : 200;
-            return ResponseEntity.status(statusCode).body(stored.getResponseBody());
+        ResponseEntity<String> replay = handleIdempotencyReplay(
+                idempotencyKey, requestHash, this::storedIdempotencyResponse);
+        if (replay != null) {
+            return replay;
         }
 
         return attemptBankCapture(payment, idempotencyKey, requestHash);
@@ -277,17 +286,10 @@ public class PaymentControlller {
 
         String requestHash = computeVoidRequestHash(payment);
 
-        // Idempotency check
-        var existingIdem = idempotencyRepository.findById(idempotencyKey);
-        if (existingIdem.isPresent()) {
-            IdempotencyModel stored = existingIdem.get();
-            if (!stored.getRequestHash().equals(requestHash)) {
-                return ResponseEntity.status(HttpStatus.CONFLICT)
-                        .body("Idempotency key reused with a different request body");
-            }
-            // Already resolved - return stored response
-            int statusCode = stored.getStatusCode() != null ? stored.getStatusCode() : 200;
-            return ResponseEntity.status(statusCode).body(stored.getResponseBody());
+        ResponseEntity<String> replay = handleIdempotencyReplay(
+                idempotencyKey, requestHash, this::storedIdempotencyResponse);
+        if (replay != null) {
+            return replay;
         }
 
         return attemptBankVoid(payment, idempotencyKey, requestHash);
