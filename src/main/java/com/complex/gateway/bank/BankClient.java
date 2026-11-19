@@ -16,6 +16,7 @@ import org.springframework.web.client.RestTemplate;
 public class BankClient {
 
     private static final String BANK_AUTH_URL = "http://localhost:8787/api/v1/authorizations";
+    private static final String BANK_CAPTURE_URL = "http://localhost:8787/api/v1/captures";
     private static final int MAX_RETRIES = 3;
     private static final long RETRY_DELAY_MILLIS = 1000;
     private static final int CONNECT_TIMEOUT_MILLIS = 5000;
@@ -50,14 +51,46 @@ public class BankClient {
                 ).getBody();
 
             } catch (HttpClientErrorException e) {
-                //else if response is 400+. Don't retry because it's an issue from the clien't requswet
                 if (e.getStatusCode() == HttpStatus.BAD_REQUEST || e.getStatusCode() == HttpStatus.PAYMENT_REQUIRED) {
                     throw new BankException("Bank declined: " + e.getMessage(), false);
                 }
                 throw new BankException("Bank client error: " + e.getMessage(), false);
 
             } catch (HttpServerErrorException | ResourceAccessException e) {
-                // If response is 500+ then retry
+                if (attempt >= MAX_RETRIES) {
+                    throw new BankException("Bank unavailable after " + MAX_RETRIES + " attempts", true);
+                }
+                sleep(RETRY_DELAY_MILLIS);
+            }
+        }
+    }
+
+    public BankCaptureResponse capture(BankCaptureRequest request, String idempotencyKey) {
+        int attempt = 0;
+        while (true) {
+            attempt++;
+
+            try {
+                HttpHeaders headers = new HttpHeaders();
+                headers.setContentType(MediaType.APPLICATION_JSON);
+                headers.set("Idempotency-Key", idempotencyKey);
+
+                HttpEntity<BankCaptureRequest> entity = new HttpEntity<>(request, headers);
+
+                return restTemplate.exchange(
+                        BANK_CAPTURE_URL,
+                        HttpMethod.POST,
+                        entity,
+                        BankCaptureResponse.class
+                ).getBody();
+
+            } catch (HttpClientErrorException e) {
+                if (e.getStatusCode() == HttpStatus.BAD_REQUEST) {
+                    throw new BankException("Bank declined capture: " + e.getMessage(), false);
+                }
+                throw new BankException("Bank client error: " + e.getMessage(), false);
+
+            } catch (HttpServerErrorException | ResourceAccessException e) {
                 if (attempt >= MAX_RETRIES) {
                     throw new BankException("Bank unavailable after " + MAX_RETRIES + " attempts", true);
                 }
