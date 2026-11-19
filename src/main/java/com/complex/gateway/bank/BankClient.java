@@ -16,6 +16,7 @@ import org.springframework.web.client.RestTemplate;
 public class BankClient {
 
     private static final String BANK_AUTH_URL = "http://localhost:8787/api/v1/authorizations";
+    private static final String BANK_VOID_URL = "http://localhost:8787/api/v1/voids";
     private static final String BANK_CAPTURE_URL = "http://localhost:8787/api/v1/captures";
     private static final int MAX_RETRIES = 3;
     private static final long RETRY_DELAY_MILLIS = 1000;
@@ -98,6 +99,41 @@ public class BankClient {
             }
         }
     }
+
+    public BankVoidResponse voidAuthorization(BankVoidRequest request, String idempotencyKey) {
+        int attempt = 0;
+        while (true) {
+            attempt++;
+
+            try {
+                HttpHeaders headers = new HttpHeaders();
+                headers.setContentType(MediaType.APPLICATION_JSON);
+                headers.set("Idempotency-Key", idempotencyKey);
+
+                HttpEntity<BankVoidRequest> entity = new HttpEntity<>(request, headers);
+
+                return restTemplate.exchange(
+                        BANK_VOID_URL,
+                        HttpMethod.POST,
+                        entity,
+                        BankVoidResponse.class
+                ).getBody();
+
+            } catch (HttpClientErrorException e) {
+                if (e.getStatusCode() == HttpStatus.BAD_REQUEST) {
+                    throw new BankException("Bank declined void: " + e.getMessage(), false);
+                }
+                throw new BankException("Bank client error: " + e.getMessage(), false);
+
+            } catch (HttpServerErrorException | ResourceAccessException e) {
+                if (attempt >= MAX_RETRIES) {
+                    throw new BankException("Bank unavailable after " + MAX_RETRIES + " attempts", true);
+                }
+                sleep(RETRY_DELAY_MILLIS);
+            }
+        }
+    }
+///÷//
 
     private void sleep(long millis) {
         try {
