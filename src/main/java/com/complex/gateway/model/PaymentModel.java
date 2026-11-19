@@ -24,7 +24,7 @@ import jakarta.persistence.Version;
         @Index(name = "idx_payment_customer", columnList = "customerId")
     })
     public class PaymentModel {
-        enum PaymentStatus {
+        public enum PaymentStatus {
             PENDING, AUTHORIZED, CAPTURED, REFUNDED, VOIDED, DECLINED
         }
         public static final String DEFAULT_CURRENCY = "USD";
@@ -54,6 +54,9 @@ import jakarta.persistence.Version;
 
         @Column(length = 20)
         private String cardBrand;
+
+        @Column(name = "authorization_id")
+        private String authorizationId;
 
         @Version
         private Long version;
@@ -152,8 +155,16 @@ import jakarta.persistence.Version;
             return updatedAt;
         }
 
-        void setStatus(PaymentStatus status) {
+        public void setStatus(PaymentStatus status) {
             this.status = status;
+        }
+
+        public String getAuthorizationId() {
+            return authorizationId;
+        }
+
+        public void setAuthorizationId(String authorizationId) {
+            this.authorizationId = authorizationId;
         }
 
     }
