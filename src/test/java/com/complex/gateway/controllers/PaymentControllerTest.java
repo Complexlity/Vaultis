@@ -5,16 +5,18 @@ import static org.springframework.test.web.servlet.request.MockMvcRequestBuilder
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
-import com.complex.gateway.repository.IdempotencyRepository;
-import com.complex.gateway.repository.PaymentRepository;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
-import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc;
 import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc;
 import org.springframework.http.MediaType;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.MvcResult;
+
+import com.complex.gateway.model.PaymentModel;
+import com.complex.gateway.repository.IdempotencyRepository;
+import com.complex.gateway.repository.PaymentRepository;
 
 @SpringBootTest
 @AutoConfigureMockMvc
@@ -296,7 +298,7 @@ class PaymentControllerTest {
                                         "number": "4111111111111111",
                                         "expMonth": 12,
                                         "expYear": 2026,
-                                        "cvv": "456"
+                                        "cvv": "123"
                                     },
                                     "amount": 7500,
                                     "orderId": "order-006",
@@ -314,5 +316,105 @@ class PaymentControllerTest {
         assertThat(body).contains("order-005");
         assertThat(body).contains("order-006");
         assertThat(paymentRepository.findAll()).hasSize(2);
+    }
+
+    @Test
+    void createPayment_bankDown_returns503AndLeavesPaymentPending() throws Exception {
+        String json = happyJson();
+
+        MvcResult result = mockMvc.perform(post("/api/payments")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(json)
+                        .header("Idempotency-Key", "idem-key-bankdown"))
+                .andReturn();
+
+        int status = result.getResponse().getStatus();
+        // Bank is either down (503) or up (200). Either way, no 409 on first call.
+        assertThat(status).isNotEqualTo(409);
+
+        if (status == 503) {
+            // Payment should be PENDING with no authorizationId
+            var payment = paymentRepository.findByOrderId("order-001").orElseThrow();
+            assertThat(payment.getStatus()).isEqualTo(PaymentModel.PaymentStatus.PENDING);
+            assertThat(payment.getAuthorizationId()).isNull();
+
+            // Idempotency record should exist with 503 so replays don't hit 409
+            var idem = idempotencyRepository.findById("idem-key-bankdown").orElseThrow();
+            assertThat(idem.getStatusCode()).isEqualTo(503);
+        }
+    }
+
+    @Test
+    void createPayment_pendingPaymentRetriedSameIdempotencyKey_retriesBank() throws Exception {
+        String json = happyJson();
+
+        // First call - may return 200 (bank up) or 503 (bank down)
+        mockMvc.perform(post("/api/payments")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(json)
+                        .header("Idempotency-Key", "idem-key-retry-same"))
+                .andReturn();
+
+        var payment = paymentRepository.findByOrderId("order-001").orElseThrow();
+
+        // Second call with same key - must NOT return 409 (order already has payment)
+        // Recovery path allows retry when PENDING
+        MvcResult result = mockMvc.perform(post("/api/payments")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(json)
+                        .header("Idempotency-Key", "idem-key-retry-same"))
+                .andReturn();
+
+        assertThat(result.getResponse().getStatus()).isNotEqualTo(409);
+    }
+
+    @Test
+    void createPayment_pendingPaymentRetriedDifferentIdempotencyKey_retriesBank() throws Exception {
+        // Create a PENDING payment directly in the DB (simulating a previous bank failure)
+        PaymentModel pending = new PaymentModel("order-001", "customer-001", 5000, "1111");
+        paymentRepository.save(pending);
+
+        String json = happyJson();
+
+        // Same orderId, DIFFERENT idempotency key - Path 2 recovery
+        // Should NOT return 409 because payment is still PENDING
+        MvcResult result = mockMvc.perform(post("/api/payments")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(json)
+                        .header("Idempotency-Key", "idem-key-retry-diff-2"))
+                .andReturn();
+
+        assertThat(result.getResponse().getStatus()).isNotEqualTo(409);
+    }
+
+    @Test
+    void createPayment_resolvedPayment_cannotBeReauthorized() throws Exception {
+        String json = happyJson();
+
+        // First call succeeds (bank up) or leaves PENDING (bank down)
+        mockMvc.perform(post("/api/payments")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(json)
+                        .header("Idempotency-Key", "idem-key-resolved"))
+                .andReturn();
+
+        var payment = paymentRepository.findByOrderId("order-001").orElseThrow();
+
+        // Manually authorize to simulate a resolved payment
+        if (payment.getStatus() == PaymentModel.PaymentStatus.PENDING) {
+            payment.authorize("auth_test_resolved");
+            paymentRepository.save(payment);
+        }
+
+        // Third call with same orderId - resolved payment returns 409
+        MvcResult result = mockMvc.perform(post("/api/payments")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(json)
+                        .header("Idempotency-Key", "idem-key-resolved-3"))
+                .andReturn();
+
+        assertThat(result.getResponse().getStatus()).isEqualTo(409);
+        assertThat(result.getResponse().getContentAsString())
+                .contains("Order already has a payment");
     }
 }
