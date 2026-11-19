@@ -69,24 +69,47 @@ public class PaymentControlller {
 
         String requestHash = computeRequestHash(request);
 
-        var existing = idempotencyRepository.findById(idempotencyKey);
-        if (existing.isPresent()) {
-            IdempotencyModel stored = existing.get();
+        // 1. Idempotency: if we already have a record for this key, check if the
+        // payment is still pending (bank call failed before). If so, retry the bank.
+        var existingIdem = idempotencyRepository.findById(idempotencyKey);
+        if (existingIdem.isPresent()) {
+            IdempotencyModel stored = existingIdem.get();
             if (!stored.getRequestHash().equals(requestHash)) {
                 return ResponseEntity.status(HttpStatus.CONFLICT)
                         .body("Idempotency key reused with a different request body");
             }
+
+            var paymentOpt = paymentRepository.findById(stored.getPaymentId());
+            if (paymentOpt.isPresent()
+                    && paymentOpt.get().getStatus() == PaymentModel.PaymentStatus.PENDING
+                    && paymentOpt.get().getAuthorizationId() == null) {
+                // Recovery path: previous bank call failed, try again with same bank idempotency key
+                return attemptBankAuthorization(paymentOpt.get(), request, idempotencyKey, requestHash);
+            }
+
+            // Payment already resolved - return the stored response
             int statusCode = stored.getStatusCode() != null ? stored.getStatusCode() : 200;
-            System.out.println("Getting stored response....");
             return ResponseEntity.status(statusCode).body(stored.getResponseBody());
         }
 
-        // Enforce one payment per orderId
-        if (paymentRepository.existsByOrderId(request.orderId())) {
+        // 2. Check for existing payment for this orderId
+        var existingPayment = paymentRepository.findByOrderId(request.orderId());
+        if (existingPayment.isPresent()) {
+            PaymentModel existing = existingPayment.get();
+
+            // Recovery path: pending payment with no bank authorization - retry the bank
+            if (existing.getStatus() == PaymentModel.PaymentStatus.PENDING
+                    && existing.getAuthorizationId() == null) {
+               // despite the new idem key, this is fine because the bank authorization uses the payment Id for the idem key and orderId has only one paymentId attached to it
+                return attemptBankAuthorization(existing, request, idempotencyKey, requestHash);
+            }
+
+            // Order already has a resolved payment
             return ResponseEntity.status(HttpStatus.CONFLICT)
                     .body("Order already has a payment: " + request.orderId());
         }
 
+        // 3. It's a new payment
         PaymentModel payment = new PaymentModel(request.orderId(), request.customerId(), request.amount(), last4);
         try {
             paymentRepository.save(payment);
@@ -96,9 +119,20 @@ public class PaymentControlller {
                     .body("Order already has a payment: " + request.orderId());
         }
 
-        // Call the mock bank to authorize the payment.
-        // The bank idempotency key is derived from our payment id so a retry
-        // never asks the bank to authorize the same payment twice.
+        return attemptBankAuthorization(payment, request, idempotencyKey, requestHash);
+    }
+
+    /**
+     * Calls the mock bank to authorize a payment. Handles success, permanent decline,
+     * and transient failure (retryable). Saves an idempotency record so a future
+     * retry with the same gateway idempotency key can find this payment.
+     */
+    private ResponseEntity<String> attemptBankAuthorization(
+            PaymentModel payment,
+            CardPaymentRequest request,
+            String idempotencyKey,
+            String requestHash) {
+
         BankAuthorizationRequest bankRequest = new BankAuthorizationRequest(
                 request.card().number(),
                 request.card().cvv(),
@@ -106,6 +140,7 @@ public class PaymentControlller {
                 request.card().expYear(),
                 request.amount()
         );
+        // Same bank idempotency key on every retry so the bank won't double-charge
         String bankIdempotencyKey = "gw-auth-" + payment.getId();
 
         try {
@@ -113,46 +148,61 @@ public class PaymentControlller {
             payment.setAuthorizationId(bankResponse.getAuthorizationId());
             payment.setStatus(PaymentModel.PaymentStatus.AUTHORIZED);
             paymentRepository.save(payment);
+
+            String response = """
+                    {
+                        "paymentReference": "%s"
+                    }
+                    """.formatted(payment.getId());
+
+            saveIdempotencyRecord(idempotencyKey, requestHash, payment.getId(), response, HttpStatus.OK.value());
+
+            return ResponseEntity.ok(response);
+
         } catch (BankException e) {
             if (e.isTransientFailure()) {
+                // Keep payment as PENDING so it can be retried later
+                payment.setStatus(PaymentModel.PaymentStatus.PENDING);
+                paymentRepository.save(payment);
+
+                // Store the 503 so the idempotency key is not lost
+                saveIdempotencyRecord(idempotencyKey, requestHash, payment.getId(),
+                        "Bank is temporarily unavailable. Please retry later.",
+                        HttpStatus.SERVICE_UNAVAILABLE.value());
+
                 return ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE)
                         .body("Bank is temporarily unavailable. Please retry later.");
             }
+
             payment.setStatus(PaymentModel.PaymentStatus.DECLINED);
             paymentRepository.save(payment);
+
+            saveIdempotencyRecord(idempotencyKey, requestHash, payment.getId(),
+                    "Bank declined authorization: " + e.getMessage(),
+                    HttpStatus.BAD_REQUEST.value());
+
             return ResponseEntity.status(HttpStatus.BAD_REQUEST)
                     .body("Bank declined authorization: " + e.getMessage());
         }
+    }
 
-        //return payment reference
-        String response = """
-                {
-                    "paymentReference": "%s"
-                }
-                """.formatted(payment.getId());
-
+    private void saveIdempotencyRecord(String key, String requestHash, String paymentId,
+                                       String responseBody, int statusCode) {
         try {
-            IdempotencyModel idem = new IdempotencyModel(idempotencyKey, requestHash, payment.getId());
-            idem.setResponseBody(response);
-            idem.setStatusCode(HttpStatus.OK.value());
+            IdempotencyModel idem = new IdempotencyModel(key, requestHash, paymentId);
+            idem.setResponseBody(responseBody);
+            idem.setStatusCode(statusCode);
             idempotencyRepository.save(idem);
         } catch (DataIntegrityViolationException e) {
-            //used to catch race events
-            var winner = idempotencyRepository.findById(idempotencyKey);
+            // Record already exists (e.g. from a previous failed attempt). Update it.
+            var winner = idempotencyRepository.findById(key);
             if (winner.isPresent()) {
                 IdempotencyModel stored = winner.get();
-                if (!stored.getRequestHash().equals(requestHash)) {
-                    return ResponseEntity.status(HttpStatus.CONFLICT)
-                            .body("Idempotency key reused with a different request body");
-                }
-                int statusCode = stored.getStatusCode() != null ? stored.getStatusCode() : 200;
-                return ResponseEntity.status(statusCode).body(stored.getResponseBody());
+                stored.setResponseBody(responseBody);
+                stored.setStatusCode(statusCode);
+                idempotencyRepository.save(stored);
             }
-            return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR)
-                    .body("Could not process payment: idempotency conflict");
         }
-
-        return ResponseEntity.ok(response);
     }
     
     @GetMapping("/payments")
