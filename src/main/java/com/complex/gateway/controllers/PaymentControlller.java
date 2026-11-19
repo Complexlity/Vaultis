@@ -122,11 +122,7 @@ public class PaymentControlller {
         return attemptBankAuthorization(payment, request, idempotencyKey, requestHash);
     }
 
-    /**
-     * Calls the mock bank to authorize a payment. Handles success, permanent decline,
-     * and transient failure (retryable). Saves an idempotency record so a future
-     * retry with the same gateway idempotency key can find this payment.
-     */
+
     private ResponseEntity<String> attemptBankAuthorization(
             PaymentModel payment,
             CardPaymentRequest request,
