@@ -10,6 +10,7 @@ import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.web.bind.annotation.GetMapping;
+import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestHeader;
@@ -18,8 +19,12 @@ import org.springframework.web.bind.annotation.RestController;
 
 import com.complex.gateway.bank.BankAuthorizationRequest;
 import com.complex.gateway.bank.BankAuthorizationResponse;
+import com.complex.gateway.bank.BankCaptureRequest;
+import com.complex.gateway.bank.BankCaptureResponse;
 import com.complex.gateway.bank.BankClient;
 import com.complex.gateway.bank.BankException;
+import com.complex.gateway.bank.BankVoidRequest;
+import com.complex.gateway.bank.BankVoidResponse;
 import com.complex.gateway.model.IdempotencyModel;
 import com.complex.gateway.model.PaymentModel;
 import com.complex.gateway.repository.IdempotencyRepository;
@@ -203,6 +208,200 @@ public class PaymentControlller {
     public ResponseEntity<Iterable<PaymentModel>> getAllPayments() {
         Iterable<PaymentModel> payments = paymentRepository.findAll();
         return ResponseEntity.<Iterable<PaymentModel>>ok(payments);
+    }
+
+    @PostMapping("/payments/{paymentReference}/capture")
+    @Transactional
+    public ResponseEntity<String> capturePayment(
+            @PathVariable String paymentReference,
+            @RequestHeader(value = "Idempotency-Key", required = false) String idempotencyKey) {
+
+        //temp used for testing purposes
+        if (idempotencyKey == null || idempotencyKey.isBlank()) {
+            idempotencyKey = generateTempIdempotencyKey();
+        }
+
+        var paymentOpt = paymentRepository.findById(paymentReference);
+        if (paymentOpt.isEmpty()) {
+            return ResponseEntity.status(HttpStatus.NOT_FOUND)
+                    .body("Payment not found: " + paymentReference);
+        }
+
+        PaymentModel payment = paymentOpt.get();
+
+        if (payment.getStatus() != PaymentModel.PaymentStatus.AUTHORIZED) {
+            return ResponseEntity.status(HttpStatus.CONFLICT)
+                    .body("Payment " + paymentReference + " is not authorized (status: " + payment.getStatus() + ")");
+        }
+
+        String requestHash = computeCaptureRequestHash(payment);
+
+        // Idempotency check
+        var existingIdem = idempotencyRepository.findById(idempotencyKey);
+        if (existingIdem.isPresent()) {
+            IdempotencyModel stored = existingIdem.get();
+            if (!stored.getRequestHash().equals(requestHash)) {
+                return ResponseEntity.status(HttpStatus.CONFLICT)
+                        .body("Idempotency key reused with a different request body");
+            }
+            // Already resolved - return stored response
+            int statusCode = stored.getStatusCode() != null ? stored.getStatusCode() : 200;
+            return ResponseEntity.status(statusCode).body(stored.getResponseBody());
+        }
+
+        return attemptBankCapture(payment, idempotencyKey, requestHash);
+    }
+
+    @PostMapping("/payments/{paymentReference}/void")
+    @Transactional
+    public ResponseEntity<String> voidPayment(
+            @PathVariable String paymentReference,
+            @RequestHeader(value = "Idempotency-Key", required = false) String idempotencyKey) {
+
+        if (idempotencyKey == null || idempotencyKey.isBlank()) {
+            idempotencyKey = generateTempIdempotencyKey();
+        }
+
+        var paymentOpt = paymentRepository.findById(paymentReference);
+        if (paymentOpt.isEmpty()) {
+            return ResponseEntity.status(HttpStatus.NOT_FOUND)
+                    .body("Payment not found: " + paymentReference);
+        }
+
+        PaymentModel payment = paymentOpt.get();
+
+        if (payment.getStatus() != PaymentModel.PaymentStatus.AUTHORIZED) {
+            return ResponseEntity.status(HttpStatus.CONFLICT)
+                    .body("Payment " + paymentReference + " is not authorized (status: " + payment.getStatus() + ")");
+        }
+
+        String requestHash = computeVoidRequestHash(payment);
+
+        // Idempotency check
+        var existingIdem = idempotencyRepository.findById(idempotencyKey);
+        if (existingIdem.isPresent()) {
+            IdempotencyModel stored = existingIdem.get();
+            if (!stored.getRequestHash().equals(requestHash)) {
+                return ResponseEntity.status(HttpStatus.CONFLICT)
+                        .body("Idempotency key reused with a different request body");
+            }
+            // Already resolved - return stored response
+            int statusCode = stored.getStatusCode() != null ? stored.getStatusCode() : 200;
+            return ResponseEntity.status(statusCode).body(stored.getResponseBody());
+        }
+
+        return attemptBankVoid(payment, idempotencyKey, requestHash);
+    }
+
+    private ResponseEntity<String> attemptBankCapture(
+            PaymentModel payment,
+            String idempotencyKey,
+            String requestHash) {
+
+        BankCaptureRequest bankRequest = new BankCaptureRequest(
+                payment.getAuthorizationId(),
+                payment.getAmount()
+        );
+        String bankIdempotencyKey = "gw-cap-" + payment.getId();
+
+        try {
+            BankCaptureResponse bankResponse = bankClient.capture(bankRequest, bankIdempotencyKey);
+            payment.capture(bankResponse.getCaptureId());
+            paymentRepository.save(payment);
+
+            String response = """
+                    {
+                        "paymentReference": "%s",
+                        "captureId": "%s"
+                    }
+                    """.formatted(payment.getId(), bankResponse.getCaptureId());
+
+            saveIdempotencyRecord(idempotencyKey, requestHash, payment.getId(), response, HttpStatus.OK.value());
+
+            return ResponseEntity.ok(response);
+
+        } catch (BankException e) {
+            if (e.isTransientFailure()) {
+                // Keep as AUTHORIZED so it can be retried
+                paymentRepository.save(payment);
+
+                saveIdempotencyRecord(idempotencyKey, requestHash, payment.getId(),
+                        "Bank is temporarily unavailable. Please retry later.",
+                        HttpStatus.SERVICE_UNAVAILABLE.value());
+
+                return ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE)
+                        .body("Bank is temporarily unavailable. Please retry later.");
+            }
+
+            // Permanent failure - keep as AUTHORIZED
+            paymentRepository.save(payment);
+
+            saveIdempotencyRecord(idempotencyKey, requestHash, payment.getId(),
+                    "Bank declined capture: " + e.getMessage(),
+                    HttpStatus.BAD_REQUEST.value());
+
+            return ResponseEntity.status(HttpStatus.BAD_REQUEST)
+                    .body("Bank declined capture: " + e.getMessage());
+        }
+    }
+
+    private ResponseEntity<String> attemptBankVoid(
+            PaymentModel payment,
+            String idempotencyKey,
+            String requestHash) {
+
+        BankVoidRequest bankRequest = new BankVoidRequest(
+                payment.getAuthorizationId()
+        );
+        String bankIdempotencyKey = "gw-void-" + payment.getId();
+
+        try {
+            BankVoidResponse bankResponse = bankClient.voidAuthorization(bankRequest, bankIdempotencyKey);
+            payment.voidPayment(bankResponse.getVoidId());
+            paymentRepository.save(payment);
+
+            String response = """
+                    {
+                        "paymentReference": "%s",
+                        "voidId": "%s"
+                    }
+                    """.formatted(payment.getId(), bankResponse.getVoidId());
+
+            saveIdempotencyRecord(idempotencyKey, requestHash, payment.getId(), response, HttpStatus.OK.value());
+
+            return ResponseEntity.ok(response);
+
+        } catch (BankException e) {
+            if (e.isTransientFailure()) {
+                // Keep as AUTHORIZED so it can be retried
+                paymentRepository.save(payment);
+
+                saveIdempotencyRecord(idempotencyKey, requestHash, payment.getId(),
+                        "Bank is temporarily unavailable. Please retry later.",
+                        HttpStatus.SERVICE_UNAVAILABLE.value());
+
+                return ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE)
+                        .body("Bank is temporarily unavailable. Please retry later.");
+            }
+
+            // Permanent failure - keep as AUTHORIZED
+            paymentRepository.save(payment);
+
+            saveIdempotencyRecord(idempotencyKey, requestHash, payment.getId(),
+                    "Bank declined void: " + e.getMessage(),
+                    HttpStatus.BAD_REQUEST.value());
+
+            return ResponseEntity.status(HttpStatus.BAD_REQUEST)
+                    .body("Bank declined void: " + e.getMessage());
+        }
+    }
+
+    private String computeCaptureRequestHash(PaymentModel payment) {
+        return payment.getId() + "|capture|" + payment.getAmount();
+    }
+
+    private String computeVoidRequestHash(PaymentModel payment) {
+        return payment.getId() + "|void|";
     }
 
     private String generateTempIdempotencyKey() {
