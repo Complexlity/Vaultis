@@ -3,10 +3,17 @@ package com.complex.gateway.controllers;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
+import java.util.List;
 import java.util.UUID;
 import java.util.function.Function;
 
 import org.springframework.dao.DataIntegrityViolationException;
+import org.springframework.data.domain.Page;
+import org.springframework.data.domain.PageRequest;
+import org.springframework.data.domain.Pageable;
+import org.springframework.data.domain.Sort;
+import org.springframework.data.web.PageableDefault;
+import org.springframework.data.web.SortDefault;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.transaction.annotation.Transactional;
@@ -41,7 +48,10 @@ import jakarta.validation.constraints.Size;
 @RestController 
 @RequestMapping("/api")
 public class PaymentControlller {
-    
+
+    private static final int MAX_PAGE_SIZE = 100;
+    private static final int DEFAULT_PAGE_SIZE = 20;
+
     private final PaymentRepository paymentRepository;
     private final IdempotencyRepository idempotencyRepository;
     private final BankClient bankClient;
@@ -224,6 +234,60 @@ public class PaymentControlller {
     public ResponseEntity<Iterable<PaymentModel>> getAllPayments() {
         Iterable<PaymentModel> payments = paymentRepository.findAll();
         return ResponseEntity.<Iterable<PaymentModel>>ok(payments);
+    }
+
+    @GetMapping("/payments/{orderId}")
+    public ResponseEntity<?> getPaymentByOrderId(@PathVariable String orderId) {
+        var payment = paymentRepository.findByOrderId(orderId);
+        if (payment.isEmpty()) {
+            return ResponseEntity.status(HttpStatus.NOT_FOUND)
+                    .body("Payment not found for order: " + orderId);
+        }
+
+        return ResponseEntity.ok(payment.get());
+    }
+
+    @GetMapping("/payments/customer/{customerId}")
+    public ResponseEntity<?> getPaymentsByCustomerId(
+            @PathVariable String customerId,
+            @PageableDefault(size = DEFAULT_PAGE_SIZE)
+            @SortDefault.SortDefaults({
+                    @SortDefault(sort = "createdAt", direction = Sort.Direction.DESC),
+                    @SortDefault(sort = "id", direction = Sort.Direction.ASC)
+            }) Pageable pageable) {
+
+        //default max page size if it's greater than 100;
+        if (pageable.getPageSize() > MAX_PAGE_SIZE) {
+        pageable = PageRequest.of(
+                pageable.getPageNumber(),
+                MAX_PAGE_SIZE,
+                pageable.getSort()
+        );
+    }
+
+
+        Page<PaymentModel> paymentPage = paymentRepository.findByCustomerId(customerId, pageable);
+
+        PaymentHistoryPage response = new PaymentHistoryPage(
+                paymentPage.getContent(),
+                paymentPage.getNumber(),
+                paymentPage.getSize(),
+                paymentPage.getPageable().getOffset(),
+                paymentPage.getTotalElements(),
+                paymentPage.getTotalPages(),
+                paymentPage.hasNext());
+
+        return ResponseEntity.ok(response);
+    }
+
+    private record PaymentHistoryPage(
+            List<PaymentModel> payments,
+            int page,
+            int size,
+            long offset,
+            long totalItems,
+            int totalPages,
+            boolean hasNext) {
     }
 
     @PostMapping("/payments/{paymentReference}/capture")
