@@ -89,7 +89,7 @@ import jakarta.persistence.Version;
         System.out.println("UTC Date & Time:   " + utcFormatter.format(now));
             return """
                         {
-            "id": "%s, 
+            "id": "%s", 
             "orderId": "%s",
             "customerId": "%s",
             "amount": %d,
