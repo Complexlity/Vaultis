@@ -58,6 +58,12 @@ import jakarta.persistence.Version;
         @Column(name = "authorization_id")
         private String authorizationId;
 
+        @Column(name = "capture_id")
+        private String captureId;
+
+        @Column(name = "void_id")
+        private String voidId;
+
         @Version
         private Long version;
 
@@ -174,8 +180,44 @@ import jakarta.persistence.Version;
             this.status = PaymentStatus.DECLINED;
         }
 
+        /**
+         * Capture this payment. Can only be called when status is AUTHORIZED.
+         * Sets captureId and transitions to CAPTURED atomically.
+         */
+        public void capture(String captureId) {
+            if (this.status != PaymentStatus.AUTHORIZED) {
+                throw new IllegalStateException(
+                        "Cannot capture payment " + id + " with status " + this.status
+                );
+            }
+            this.captureId = captureId;
+            this.status = PaymentStatus.CAPTURED;
+        }
+
+        /**
+         * Void this payment. Can only be called when status is AUTHORIZED.
+         * Sets voidId and transitions to VOIDED atomically.
+         */
+        public void voidPayment(String voidId) {
+            if (this.status != PaymentStatus.AUTHORIZED) {
+                throw new IllegalStateException(
+                        "Cannot void payment " + id + " with status " + this.status
+                );
+            }
+            this.voidId = voidId;
+            this.status = PaymentStatus.VOIDED;
+        }
+
         public String getAuthorizationId() {
             return authorizationId;
+        }
+
+        public String getCaptureId() {
+            return captureId;
+        }
+
+        public String getVoidId() {
+            return voidId;
         }
 
     }
