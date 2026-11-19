@@ -19,9 +19,6 @@ public class BankAuthorizationResponse {
     @JsonProperty("created_at")
     private String createdAt;
 
-    public BankAuthorizationResponse() {
-    }
-
     public String getAuthorizationId() {
         return authorizationId;
     }
