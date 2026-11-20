@@ -2,21 +2,23 @@ package com.complex.gateway.statemachine;
 
 import java.util.Set;
 
+import com.complex.gateway.model.PaymentModel.PaymentStatus;
+
 import org.springframework.stereotype.Component;
 
 @Component
 public class PaymentStateMachine {
 
-    public boolean canApply(PaymentState current, PaymentEvent event) {
+    public boolean canApply(PaymentStatus current, PaymentEvent event) {
         return current.targetFor(event) != null;
     }
 
-    public Set<PaymentEvent> allowedEvents(PaymentState current) {
+    public Set<PaymentEvent> allowedEvents(PaymentStatus current) {
         return current.allowedEvents();
     }
 
-    public PaymentState next(PaymentState current, PaymentEvent event) {
-        PaymentState target = current.targetFor(event);
+    public PaymentStatus next(PaymentStatus current, PaymentEvent event) {
+        PaymentStatus target = current.targetFor(event);
         if (target == null) {
             throw new InvalidTransitionException(current, event, allowedEvents(current));
         }

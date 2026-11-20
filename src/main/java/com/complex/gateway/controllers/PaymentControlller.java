@@ -42,7 +42,6 @@ import com.complex.gateway.repository.IdempotencyRepository;
 import com.complex.gateway.repository.PaymentRepository;
 import com.complex.gateway.statemachine.InvalidTransitionException;
 import com.complex.gateway.statemachine.PaymentEvent;
-import com.complex.gateway.statemachine.PaymentState;
 import com.complex.gateway.statemachine.PaymentStateMachine;
 
 import jakarta.validation.Valid;
@@ -567,8 +566,8 @@ public class PaymentControlller {
         }
     }
 
-    private PaymentState nextState(PaymentModel payment, PaymentEvent event) {
-        PaymentState current = stateOf(payment);
+    private PaymentModel.PaymentStatus nextState(PaymentModel payment, PaymentEvent event) {
+        PaymentModel.PaymentStatus current = stateOf(payment);
         try {
             return paymentStateMachine.next(current, event);
         } catch (InvalidTransitionException e) {
@@ -579,8 +578,8 @@ public class PaymentControlller {
         }
     }
 
-    private PaymentState stateOf(PaymentModel payment) {
-        return PaymentState.valueOf(payment.getStatus().name());
+    private PaymentModel.PaymentStatus stateOf(PaymentModel payment) {
+        return payment.getStatus();
     }
 
     private String computeCaptureRequestHash(PaymentModel payment) {

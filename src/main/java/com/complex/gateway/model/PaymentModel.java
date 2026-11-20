@@ -3,12 +3,15 @@ package com.complex.gateway.model;
 import java.time.Instant;
 import java.time.ZoneOffset;
 import java.time.format.DateTimeFormatter;
+import java.util.Collections;
+import java.util.EnumMap;
 import java.util.Locale;
+import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 
 import com.complex.gateway.statemachine.InvalidTransitionException;
 import com.complex.gateway.statemachine.PaymentEvent;
-import com.complex.gateway.statemachine.PaymentState;
 import com.complex.gateway.statemachine.PaymentStateMachine;
 
 import jakarta.persistence.Column;
@@ -33,7 +36,36 @@ import jakarta.persistence.Version;
         private static final PaymentStateMachine STATE_MACHINE = new PaymentStateMachine();
 
         public enum PaymentStatus {
-            PENDING, AUTHORIZED, CAPTURED, REFUNDED, VOIDED, DECLINED
+            PENDING,
+            AUTHORIZED,
+            CAPTURED,
+            REFUNDED,
+            VOIDED,
+            DECLINED;
+
+            private static final Map<PaymentStatus, Map<PaymentEvent, PaymentStatus>> TRANSITIONS =
+                    new EnumMap<>(PaymentStatus.class);
+
+            static {
+                TRANSITIONS.put(PENDING, Map.of(
+                        PaymentEvent.AUTHORIZE, AUTHORIZED,
+                        PaymentEvent.DECLINE, DECLINED));
+                TRANSITIONS.put(AUTHORIZED, Map.of(
+                        PaymentEvent.CAPTURE, CAPTURED,
+                        PaymentEvent.VOID, VOIDED));
+                TRANSITIONS.put(CAPTURED, Map.of(PaymentEvent.REFUND, REFUNDED));
+                TRANSITIONS.put(REFUNDED, Map.of());
+                TRANSITIONS.put(VOIDED, Map.of());
+                TRANSITIONS.put(DECLINED, Map.of());
+            }
+
+            public PaymentStatus targetFor(PaymentEvent event) {
+                return TRANSITIONS.get(this).get(event);
+            }
+
+            public Set<PaymentEvent> allowedEvents() {
+                return Collections.unmodifiableSet(TRANSITIONS.get(this).keySet());
+            }
         }
         public static final String DEFAULT_CURRENCY = "USD";
         public static final String DEFAULT_CARD_BRAND = "VISA";
@@ -182,12 +214,8 @@ import jakarta.persistence.Version;
         }
 
         public void decline() {
-            if (this.status != PaymentStatus.PENDING) {
-                throw new IllegalStateException(
-                        "Cannot decline payment " + id + " with status " + this.status
-                );
-            }
-            this.status = PaymentStatus.DECLINED;
+            PaymentStatus nextStatus = nextStatus(PaymentEvent.DECLINE);
+            this.status = nextStatus;
         }
 
         /**
@@ -218,13 +246,12 @@ import jakarta.persistence.Version;
         }
 
         private PaymentStatus nextStatus(PaymentEvent event) {
-            PaymentState current = PaymentState.valueOf(status.name());
             try {
-                PaymentState next = STATE_MACHINE.next(current, event);
-                return PaymentStatus.valueOf(next.name());
+                PaymentStatus next = STATE_MACHINE.next(this.status, event);
+                return next;
             } catch (InvalidTransitionException e) {
                 String action = event.name().toLowerCase(Locale.ROOT);
-                throw new InvalidTransitionException(current, event, e.getAllowedEvents(),
+                throw new InvalidTransitionException(this.status, event, e.getAllowedEvents(),
                         "Cannot " + action + " payment " + id + " with status " + status);
             }
         }

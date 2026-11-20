@@ -2,15 +2,17 @@ package com.complex.gateway.statemachine;
 
 import java.util.Set;
 
+import com.complex.gateway.model.PaymentModel.PaymentStatus;
+
 public class InvalidTransitionException extends IllegalStateException {
     private static final long serialVersionUID = 1L;
 
-    private final PaymentState from;
+    private final PaymentStatus from;
     private final PaymentEvent event;
     private final Set<PaymentEvent> allowedEvents;
 
     public InvalidTransitionException(
-            PaymentState from,
+            PaymentStatus from,
             PaymentEvent event,
             Set<PaymentEvent> allowedEvents) {
         this(from, event, allowedEvents,
@@ -18,7 +20,7 @@ public class InvalidTransitionException extends IllegalStateException {
     }
 
     public InvalidTransitionException(
-            PaymentState from,
+            PaymentStatus from,
             PaymentEvent event,
             Set<PaymentEvent> allowedEvents,
             String message) {
@@ -28,7 +30,7 @@ public class InvalidTransitionException extends IllegalStateException {
         this.allowedEvents = Set.copyOf(allowedEvents);
     }
 
-    public PaymentState getFrom() {
+    public PaymentStatus getFrom() {
         return from;
     }
 
