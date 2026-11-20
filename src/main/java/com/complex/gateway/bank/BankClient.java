@@ -18,6 +18,7 @@ public class BankClient {
     private static final String BANK_AUTH_URL = "http://localhost:8787/api/v1/authorizations";
     private static final String BANK_VOID_URL = "http://localhost:8787/api/v1/voids";
     private static final String BANK_CAPTURE_URL = "http://localhost:8787/api/v1/captures";
+    private static final String BANK_REFUND_URL = "http://localhost:8787/api/v1/refunds";
     private static final int MAX_RETRIES = 3;
     private static final long RETRY_DELAY_MILLIS = 1000;
     private static final int CONNECT_TIMEOUT_MILLIS = 5000;
@@ -133,7 +134,37 @@ public class BankClient {
             }
         }
     }
-///÷//
+
+    public BankRefundResponse refund(BankRefundRequest request, String idempotencyKey) {
+        int attempt = 0;
+        while (true) {
+            attempt++;
+
+            try {
+                HttpHeaders headers = new HttpHeaders();
+                headers.setContentType(MediaType.APPLICATION_JSON);
+                headers.set("Idempotency-Key", idempotencyKey);
+
+                HttpEntity<BankRefundRequest> entity = new HttpEntity<>(request, headers);
+
+                return restTemplate.exchange(
+                        BANK_REFUND_URL,
+                        HttpMethod.POST,
+                        entity,
+                        BankRefundResponse.class
+                ).getBody();
+
+            } catch (HttpClientErrorException e) {
+                throw new BankException(e.getMessage(), false);
+
+            } catch (HttpServerErrorException | ResourceAccessException e) {
+                if (attempt >= MAX_RETRIES) {
+                    throw new BankException("Bank unavailable after " + MAX_RETRIES + " attempts", true);
+                }
+                sleep(RETRY_DELAY_MILLIS);
+            }
+        }
+    }
 
     private void sleep(long millis) {
         try {
