@@ -18,10 +18,16 @@ import org.springframework.http.MediaType;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.MvcResult;
 
+import com.complex.gateway.bank.BankAuthorizationRequest;
+import com.complex.gateway.bank.BankAuthorizationResponse;
+import com.complex.gateway.bank.BankCaptureRequest;
+import com.complex.gateway.bank.BankCaptureResponse;
 import com.complex.gateway.bank.BankClient;
 import com.complex.gateway.bank.BankException;
 import com.complex.gateway.bank.BankRefundRequest;
 import com.complex.gateway.bank.BankRefundResponse;
+import com.complex.gateway.bank.BankVoidRequest;
+import com.complex.gateway.bank.BankVoidResponse;
 import com.complex.gateway.model.PaymentModel;
 import com.complex.gateway.repository.IdempotencyRepository;
 import com.complex.gateway.repository.PaymentRepository;
@@ -67,6 +73,7 @@ class PaymentControllerTest {
 
     @Test
     void createPayment_happyPath_returnsCreatedPaymentAndPersists() throws Exception {
+        bankUp();
         String json = happyJson();
 
         MvcResult result = mockMvc.perform(post("/api/payments")
@@ -94,6 +101,7 @@ class PaymentControllerTest {
 
     @Test
     void createPayment_idempotentReplay_returnsStoredResponse() throws Exception {
+        bankUp();
         String key = "idem-key-replay";
         String json = happyJson();
 
@@ -120,6 +128,7 @@ class PaymentControllerTest {
 
     @Test
     void createPayment_idempotencyConflict_differentBody_returns409() throws Exception {
+        bankUp();
         String key = "idem-key-conflict";
         String json = happyJson();
 
@@ -158,6 +167,7 @@ class PaymentControllerTest {
 
     @Test
     void createPayment_duplicateOrderId_differentIdempotencyKey_returns409() throws Exception {
+        bankUp();
         String json = happyJson();
 
         // First payment for order-001.
@@ -283,6 +293,7 @@ class PaymentControllerTest {
 
     @Test
     void getAllPayments_returnsOk() throws Exception {
+        bankUp();
         // Two distinct orders, each with its own payment.
         mockMvc.perform(post("/api/payments")
                         .contentType(MediaType.APPLICATION_JSON)
@@ -345,6 +356,7 @@ class PaymentControllerTest {
 
     @Test
     void getPaymentsByCustomerId_returnsRequestedPageAndPaginationDetails() throws Exception {
+        bankUp();
         for (int i = 1; i <= 5; i++) {
             paymentRepository.save(new PaymentModel("customer-order-" + i, "customer-page", 5000, "1111"));
         }
@@ -387,6 +399,7 @@ class PaymentControllerTest {
 
     @Test
     void createPayment_bankDown_returns503AndLeavesPaymentPending() throws Exception {
+        bankDown();
         String json = happyJson();
 
         MvcResult result = mockMvc.perform(post("/api/payments")
@@ -395,27 +408,24 @@ class PaymentControllerTest {
                         .header("Idempotency-Key", "idem-key-bankdown"))
                 .andReturn();
 
-        int status = result.getResponse().getStatus();
-        // Bank is either down (503) or up (200). Either way, no 409 on first call.
-        assertThat(status).isNotEqualTo(409);
+        assertThat(result.getResponse().getStatus()).isEqualTo(503);
 
-        if (status == 503) {
-            // Payment should be PENDING with no authorizationId
-            var payment = paymentRepository.findByOrderId("order-001").orElseThrow();
-            assertThat(payment.getStatus()).isEqualTo(PaymentModel.PaymentStatus.PENDING);
-            assertThat(payment.getAuthorizationId()).isNull();
+        // Payment should be PENDING with no authorizationId
+        var payment = paymentRepository.findByOrderId("order-001").orElseThrow();
+        assertThat(payment.getStatus()).isEqualTo(PaymentModel.PaymentStatus.PENDING);
+        assertThat(payment.getAuthorizationId()).isNull();
 
-            // Idempotency record should exist with 503 so replays don't hit 409
-            var idem = idempotencyRepository.findById("idem-key-bankdown").orElseThrow();
-            assertThat(idem.getStatusCode()).isEqualTo(503);
-        }
+        // Idempotency record should exist with 503 so replays don't hit 409
+        var idem = idempotencyRepository.findById("idem-key-bankdown").orElseThrow();
+        assertThat(idem.getStatusCode()).isEqualTo(503);
     }
 
     @Test
     void createPayment_pendingPaymentRetriedSameIdempotencyKey_retriesBank() throws Exception {
+        bankDown();
         String json = happyJson();
 
-        // First call - may return 200 (bank up) or 503 (bank down)
+        // First call - bank is down, payment left PENDING
         mockMvc.perform(post("/api/payments")
                         .contentType(MediaType.APPLICATION_JSON)
                         .content(json)
@@ -423,9 +433,10 @@ class PaymentControllerTest {
                 .andReturn();
 
         var payment = paymentRepository.findByOrderId("order-001").orElseThrow();
+        assertThat(payment.getStatus()).isEqualTo(PaymentModel.PaymentStatus.PENDING);
 
-        // Second call with same key - must NOT return 409 (order already has payment)
-        // Recovery path allows retry when PENDING
+        // Second call with same key - bank is back up, recovery path retries the bank
+        bankUp();
         MvcResult result = mockMvc.perform(post("/api/payments")
                         .contentType(MediaType.APPLICATION_JSON)
                         .content(json)
@@ -437,6 +448,7 @@ class PaymentControllerTest {
 
     @Test
     void createPayment_pendingPaymentRetriedDifferentIdempotencyKey_retriesBank() throws Exception {
+        bankDown();
         // Create a PENDING payment directly in the DB (simulating a previous bank failure)
         PaymentModel pending = new PaymentModel("order-001", "customer-001", 5000, "1111");
         paymentRepository.save(pending);
@@ -444,34 +456,30 @@ class PaymentControllerTest {
         String json = happyJson();
 
         // Same orderId, DIFFERENT idempotency key - Path 2 recovery
-        // Should NOT return 409 because payment is still PENDING
+        // Bank is down so the retry returns 503, never 409
         MvcResult result = mockMvc.perform(post("/api/payments")
                         .contentType(MediaType.APPLICATION_JSON)
                         .content(json)
                         .header("Idempotency-Key", "idem-key-retry-diff-2"))
                 .andReturn();
 
-        assertThat(result.getResponse().getStatus()).isNotEqualTo(409);
+        assertThat(result.getResponse().getStatus()).isEqualTo(503);
     }
 
     @Test
     void createPayment_resolvedPayment_cannotBeReauthorized() throws Exception {
+        bankUp();
         String json = happyJson();
 
-        // First call succeeds (bank up) or leaves PENDING (bank down)
+        // First call succeeds (bank up)
         mockMvc.perform(post("/api/payments")
                         .contentType(MediaType.APPLICATION_JSON)
                         .content(json)
                         .header("Idempotency-Key", "idem-key-resolved"))
-                .andReturn();
+                .andExpect(status().isOk());
 
         var payment = paymentRepository.findByOrderId("order-001").orElseThrow();
-
-        // Manually authorize to simulate a resolved payment
-        if (payment.getStatus() == PaymentModel.PaymentStatus.PENDING) {
-            payment.authorize("auth_test_resolved");
-            paymentRepository.save(payment);
-        }
+        assertThat(payment.getStatus()).isEqualTo(PaymentModel.PaymentStatus.AUTHORIZED);
 
         // Third call with same orderId - resolved payment returns 409
         MvcResult result = mockMvc.perform(post("/api/payments")
@@ -487,7 +495,7 @@ class PaymentControllerTest {
 
     @Test
     void refundCapturedPayment_returnsRefundConfirmationAndPersistsReceipt() throws Exception {
-        bankClient.response = refundResponse("ref_test_1");
+        bankClient.refundResponse = refundResponse("ref_test_1");
         PaymentModel payment = capturedPayment("order-refund-1", 5000);
 
         mockMvc.perform(post("/api/payments/{id}/refund", payment.getId())
@@ -502,9 +510,9 @@ class PaymentControllerTest {
         assertThat(saved.getRefundedAt()).isNotNull();
 
         assertThat(bankClient.refundCalls).isEqualTo(1);
-        assertThat(bankClient.lastRequest.getCaptureId()).isEqualTo(payment.getCaptureId());
-        assertThat(bankClient.lastRequest.getAmount()).isEqualTo(5000);
-        assertThat(bankClient.lastIdempotencyKey).isEqualTo("gw-refund-" + payment.getId());
+        assertThat(bankClient.lastRefundRequest.getCaptureId()).isEqualTo(payment.getCaptureId());
+        assertThat(bankClient.lastRefundRequest.getAmount()).isEqualTo(5000);
+        assertThat(bankClient.lastRefundIdempotencyKey).isEqualTo("gw-refund-" + payment.getId());
     }
 
     @Test
@@ -545,7 +553,7 @@ class PaymentControllerTest {
 
     @Test
     void refundIdempotentReplay_returnsStoredResponseWithoutCallingBankAgain() throws Exception {
-        bankClient.response = refundResponse("ref_test_replay");
+        bankClient.refundResponse = refundResponse("ref_test_replay");
         PaymentModel payment = capturedPayment("order-refund-replay", 5000);
         String key = "idem-refund-replay";
 
@@ -566,7 +574,7 @@ class PaymentControllerTest {
 
     @Test
     void refundIdempotencyKeyReusedForDifferentPayment_returns409() throws Exception {
-        bankClient.response = refundResponse("ref_test_conflict");
+        bankClient.refundResponse = refundResponse("ref_test_conflict");
         PaymentModel first = capturedPayment("order-refund-conflict-1", 5000);
         PaymentModel second = capturedPayment("order-refund-conflict-2", 5000);
         String key = "idem-refund-conflict";
@@ -584,7 +592,7 @@ class PaymentControllerTest {
 
     @Test
     void refundPermanentBankFailure_returns400AndKeepsPaymentCaptured() throws Exception {
-        bankClient.failure = new BankException("insufficient funds", false);
+        bankClient.refundFailure = new BankException("insufficient funds", false);
         PaymentModel payment = capturedPayment("order-refund-declined", 5000);
         String key = "idem-refund-declined";
 
@@ -608,7 +616,7 @@ class PaymentControllerTest {
 
     @Test
     void refundTransientBankFailure_returns503AndRetriesOnReplay() throws Exception {
-        bankClient.failure = new BankException("bank unavailable", true);
+        bankClient.refundFailure = new BankException("bank unavailable", true);
         PaymentModel payment = capturedPayment("order-refund-transient", 5000);
         String key = "idem-refund-transient";
 
@@ -621,8 +629,8 @@ class PaymentControllerTest {
         assertThat(idempotencyRepository.findById(key).orElseThrow().getStatusCode()).isEqualTo(503);
 
         // The payment is still captured, so replaying the key retries the bank.
-        bankClient.failure = null;
-        bankClient.response = refundResponse("ref_test_after_retry");
+        bankClient.refundFailure = null;
+        bankClient.refundResponse = refundResponse("ref_test_after_retry");
 
         mockMvc.perform(post("/api/payments/{id}/refund", payment.getId())
                         .header("Idempotency-Key", key))
@@ -634,6 +642,21 @@ class PaymentControllerTest {
         assertThat(saved.getStatus()).isEqualTo(PaymentModel.PaymentStatus.REFUNDED);
         assertThat(saved.getRefundId()).isEqualTo("ref_test_after_retry");
         assertThat(idempotencyRepository.findById(key).orElseThrow().getStatusCode()).isEqualTo(200);
+    }
+
+    private void bankUp() {
+        bankClient.authorizeFailure = null;
+        BankAuthorizationResponse response = new BankAuthorizationResponse();
+        response.setAuthorizationId("auth_test");
+        response.setStatus("authorized");
+        response.setAmount(5000);
+        response.setCurrency("USD");
+        bankClient.authorizeResponse = response;
+    }
+
+    private void bankDown() {
+        bankClient.authorizeFailure = new BankException("bank unavailable", true);
+        bankClient.authorizeResponse = null;
     }
 
     private PaymentModel capturedPayment(String orderId, long amount) {
@@ -665,29 +688,102 @@ class PaymentControllerTest {
 
     static class FakeBankClient extends BankClient {
 
-        private BankRefundResponse response;
-        private BankException failure;
+        // Authorize
+        private BankAuthorizationResponse authorizeResponse;
+        private BankException authorizeFailure;
+        int authorizeCalls;
+        BankAuthorizationRequest lastAuthorizeRequest;
+        String lastAuthorizeIdempotencyKey;
+
+        // Capture
+        private BankCaptureResponse captureResponse;
+        private BankException captureFailure;
+        int captureCalls;
+        BankCaptureRequest lastCaptureRequest;
+        String lastCaptureIdempotencyKey;
+
+        // Void
+        private BankVoidResponse voidResponse;
+        private BankException voidFailure;
+        int voidCalls;
+        BankVoidRequest lastVoidRequest;
+        String lastVoidIdempotencyKey;
+
+        // Refund
+        private BankRefundResponse refundResponse;
+        private BankException refundFailure;
         private int refundCalls;
-        private BankRefundRequest lastRequest;
-        private String lastIdempotencyKey;
+        private BankRefundRequest lastRefundRequest;
+        private String lastRefundIdempotencyKey;
+
+        @Override
+        public BankAuthorizationResponse authorize(BankAuthorizationRequest request, String idempotencyKey) {
+            authorizeCalls++;
+            lastAuthorizeRequest = request;
+            lastAuthorizeIdempotencyKey = idempotencyKey;
+            if (authorizeFailure != null) {
+                throw authorizeFailure;
+            }
+            return authorizeResponse;
+        }
+
+        @Override
+        public BankCaptureResponse capture(BankCaptureRequest request, String idempotencyKey) {
+            captureCalls++;
+            lastCaptureRequest = request;
+            lastCaptureIdempotencyKey = idempotencyKey;
+            if (captureFailure != null) {
+                throw captureFailure;
+            }
+            return captureResponse;
+        }
+
+        @Override
+        public BankVoidResponse voidAuthorization(BankVoidRequest request, String idempotencyKey) {
+            voidCalls++;
+            lastVoidRequest = request;
+            lastVoidIdempotencyKey = idempotencyKey;
+            if (voidFailure != null) {
+                throw voidFailure;
+            }
+            return voidResponse;
+        }
 
         @Override
         public BankRefundResponse refund(BankRefundRequest request, String idempotencyKey) {
             refundCalls++;
-            lastRequest = request;
-            lastIdempotencyKey = idempotencyKey;
-            if (failure != null) {
-                throw failure;
+            lastRefundRequest = request;
+            lastRefundIdempotencyKey = idempotencyKey;
+            if (refundFailure != null) {
+                throw refundFailure;
             }
-            return response;
+            return refundResponse;
         }
 
         void reset() {
-            response = null;
-            failure = null;
+            authorizeResponse = null;
+            authorizeFailure = null;
+            authorizeCalls = 0;
+            lastAuthorizeRequest = null;
+            lastAuthorizeIdempotencyKey = null;
+
+            captureResponse = null;
+            captureFailure = null;
+            captureCalls = 0;
+            lastCaptureRequest = null;
+            lastCaptureIdempotencyKey = null;
+
+            voidResponse = null;
+            voidFailure = null;
+            voidCalls = 0;
+            lastVoidRequest = null;
+            lastVoidIdempotencyKey = null;
+
+            refundResponse = null;
+            refundFailure = null;
             refundCalls = 0;
-            lastRequest = null;
-            lastIdempotencyKey = null;
+            lastRefundRequest = null;
+            lastRefundIdempotencyKey = null;
         }
     }
 }
