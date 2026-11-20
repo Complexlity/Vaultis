@@ -31,6 +31,8 @@ import com.complex.gateway.bank.BankCaptureRequest;
 import com.complex.gateway.bank.BankCaptureResponse;
 import com.complex.gateway.bank.BankClient;
 import com.complex.gateway.bank.BankException;
+import com.complex.gateway.bank.BankRefundRequest;
+import com.complex.gateway.bank.BankRefundResponse;
 import com.complex.gateway.bank.BankVoidRequest;
 import com.complex.gateway.bank.BankVoidResponse;
 import com.complex.gateway.model.IdempotencyModel;
@@ -359,6 +361,45 @@ public class PaymentControlller {
         return attemptBankVoid(payment, idempotencyKey, requestHash);
     }
 
+    @PostMapping("/payments/{paymentReference}/refund")
+    @Transactional
+    public ResponseEntity<String> refundPayment(
+            @PathVariable String paymentReference,
+            @RequestHeader(value = "Idempotency-Key", required = false) String idempotencyKey) {
+
+        final String resolvedIdempotencyKey = (idempotencyKey == null || idempotencyKey.isBlank())
+                ? generateTempIdempotencyKey()
+                : idempotencyKey;
+
+        var paymentOpt = paymentRepository.findById(paymentReference);
+        if (paymentOpt.isEmpty()) {
+            return ResponseEntity.status(HttpStatus.NOT_FOUND)
+                    .body("Payment not found: " + paymentReference);
+        }
+
+        PaymentModel payment = paymentOpt.get();
+        String requestHash = computeRefundRequestHash(payment);
+
+        ResponseEntity<String> replay = handleIdempotencyReplay(resolvedIdempotencyKey, requestHash, stored -> {
+            if (stored.getStatusCode() != null
+                    && stored.getStatusCode() == HttpStatus.SERVICE_UNAVAILABLE.value()
+                    && payment.getStatus() == PaymentModel.PaymentStatus.CAPTURED) {
+                return attemptBankRefund(payment, resolvedIdempotencyKey, requestHash);
+            }
+            return storedIdempotencyResponse(stored);
+        });
+        if (replay != null) {
+            return replay;
+        }
+
+        if (payment.getStatus() != PaymentModel.PaymentStatus.CAPTURED) {
+            return ResponseEntity.status(HttpStatus.CONFLICT)
+                    .body("Payment " + paymentReference + " is not captured (status: " + payment.getStatus() + ")");
+        }
+
+        return attemptBankRefund(payment, resolvedIdempotencyKey, requestHash);
+    }
+
     private ResponseEntity<String> attemptBankCapture(
             PaymentModel payment,
             String idempotencyKey,
@@ -462,12 +503,55 @@ public class PaymentControlller {
         }
     }
 
+    private ResponseEntity<String> attemptBankRefund(
+            PaymentModel payment,
+            String idempotencyKey,
+            String requestHash) {
+
+        BankRefundRequest bankRequest = new BankRefundRequest(
+                payment.getCaptureId(),
+                payment.getAmount()
+        );
+        String bankIdempotencyKey = "gw-refund-" + payment.getId();
+
+        try {
+            BankRefundResponse bankResponse = bankClient.refund(bankRequest, bankIdempotencyKey);
+            payment.refund(bankResponse.getRefundId());
+            paymentRepository.save(payment);
+
+            String response = """
+                    {
+                        "paymentReference": "%s",
+                        "refundId": "%s"
+                    }
+                    """.formatted(payment.getId(), bankResponse.getRefundId());
+
+            saveIdempotencyRecord(idempotencyKey, requestHash, payment.getId(), response, HttpStatus.OK.value());
+            return ResponseEntity.ok(response);
+
+        } catch (BankException e) {
+            HttpStatus status = e.isTransientFailure()
+                    ? HttpStatus.SERVICE_UNAVAILABLE
+                    : HttpStatus.BAD_REQUEST;
+            String message = e.isTransientFailure()
+                    ? "Bank is temporarily unavailable. Please retry later."
+                    : "Bank declined refund: " + e.getMessage();
+
+            saveIdempotencyRecord(idempotencyKey, requestHash, payment.getId(), message, status.value());
+            return ResponseEntity.status(status).body(message);
+        }
+    }
+
     private String computeCaptureRequestHash(PaymentModel payment) {
         return payment.getId() + "|capture|" + payment.getAmount();
     }
 
     private String computeVoidRequestHash(PaymentModel payment) {
         return payment.getId() + "|void|";
+    }
+
+    private String computeRefundRequestHash(PaymentModel payment) {
+        return payment.getId() + "|refund|" + payment.getCaptureId() + "|" + payment.getAmount();
     }
 
     private String generateTempIdempotencyKey() {
