@@ -64,6 +64,12 @@ import jakarta.persistence.Version;
         @Column(name = "void_id")
         private String voidId;
 
+        @Column(name = "refund_id")
+        private String refundId;
+
+        @Column(name = "refunded_at")
+        private Instant refundedAt;
+
         @Version
         private Long version;
 
@@ -208,6 +214,17 @@ import jakarta.persistence.Version;
             this.status = PaymentStatus.VOIDED;
         }
 
+        public void refund(String refundId) {
+            if (this.status != PaymentStatus.CAPTURED) {
+                throw new IllegalStateException(
+                        "Cannot refund payment " + id + " with status " + this.status
+                );
+            }
+            this.refundId = refundId;
+            this.refundedAt = Instant.now();
+            this.status = PaymentStatus.REFUNDED;
+        }
+
         public String getAuthorizationId() {
             return authorizationId;
         }
@@ -218,6 +235,14 @@ import jakarta.persistence.Version;
 
         public String getVoidId() {
             return voidId;
+        }
+
+        public String getRefundId() {
+            return refundId;
+        }
+
+        public Instant getRefundedAt() {
+            return refundedAt;
         }
 
     }
