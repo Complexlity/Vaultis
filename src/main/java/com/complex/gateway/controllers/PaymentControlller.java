@@ -4,6 +4,7 @@ import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.util.List;
+import java.util.Locale;
 import java.util.UUID;
 import java.util.function.Function;
 
@@ -39,6 +40,10 @@ import com.complex.gateway.model.IdempotencyModel;
 import com.complex.gateway.model.PaymentModel;
 import com.complex.gateway.repository.IdempotencyRepository;
 import com.complex.gateway.repository.PaymentRepository;
+import com.complex.gateway.statemachine.InvalidTransitionException;
+import com.complex.gateway.statemachine.PaymentEvent;
+import com.complex.gateway.statemachine.PaymentState;
+import com.complex.gateway.statemachine.PaymentStateMachine;
 
 import jakarta.validation.Valid;
 import jakarta.validation.constraints.Max;
@@ -57,13 +62,16 @@ public class PaymentControlller {
     private final PaymentRepository paymentRepository;
     private final IdempotencyRepository idempotencyRepository;
     private final BankClient bankClient;
+    private final PaymentStateMachine paymentStateMachine;
 
     public PaymentControlller(PaymentRepository paymentRepository,
                               IdempotencyRepository idempotencyRepository,
-                              BankClient bankClient) {
+                              BankClient bankClient,
+                              PaymentStateMachine paymentStateMachine) {
         this.paymentRepository = paymentRepository;
         this.idempotencyRepository = idempotencyRepository;
         this.bankClient = bankClient;
+        this.paymentStateMachine = paymentStateMachine;
     }
 
     @PostMapping("/payments")
@@ -92,7 +100,7 @@ public class PaymentControlller {
         ResponseEntity<String> replay = handleIdempotencyReplay(idempotencyKey, requestHash, stored -> {
             var paymentOpt = paymentRepository.findById(stored.getPaymentId());
             if (paymentOpt.isPresent()
-                    && paymentOpt.get().getStatus() == PaymentModel.PaymentStatus.PENDING
+                    && canApply(paymentOpt.get(), PaymentEvent.AUTHORIZE)
                     && paymentOpt.get().getAuthorizationId() == null) {
                 // Recovery path: previous bank call failed, try again with same bank idempotency key
                     return attemptBankAuthorization(paymentOpt.get(), request, replayIdempotencyKey, requestHash);
@@ -110,7 +118,7 @@ public class PaymentControlller {
             PaymentModel existing = existingPayment.get();
 
             // Recovery path: pending payment with no bank authorization - retry the bank
-            if (existing.getStatus() == PaymentModel.PaymentStatus.PENDING
+            if (canApply(existing, PaymentEvent.AUTHORIZE)
                     && existing.getAuthorizationId() == null) {
                // despite the new idem key, this is fine because the bank authorization uses the payment Id for the idem key and orderId has only one paymentId attached to it
                 return attemptBankAuthorization(existing, request, idempotencyKey, requestHash);
@@ -140,6 +148,8 @@ public class PaymentControlller {
             CardPaymentRequest request,
             String idempotencyKey,
             String requestHash) {
+
+        nextState(payment, PaymentEvent.AUTHORIZE);
 
         BankAuthorizationRequest bankRequest = new BankAuthorizationRequest(
                 request.card().number(),
@@ -311,7 +321,7 @@ public class PaymentControlller {
 
         PaymentModel payment = paymentOpt.get();
 
-        if (payment.getStatus() != PaymentModel.PaymentStatus.AUTHORIZED) {
+        if (!canApply(payment, PaymentEvent.CAPTURE)) {
             return ResponseEntity.status(HttpStatus.CONFLICT)
                     .body("Payment " + paymentReference + " is not authorized (status: " + payment.getStatus() + ")");
         }
@@ -345,7 +355,7 @@ public class PaymentControlller {
 
         PaymentModel payment = paymentOpt.get();
 
-        if (payment.getStatus() != PaymentModel.PaymentStatus.AUTHORIZED) {
+        if (!canApply(payment, PaymentEvent.VOID)) {
             return ResponseEntity.status(HttpStatus.CONFLICT)
                     .body("Payment " + paymentReference + " is not authorized (status: " + payment.getStatus() + ")");
         }
@@ -383,7 +393,7 @@ public class PaymentControlller {
         ResponseEntity<String> replay = handleIdempotencyReplay(resolvedIdempotencyKey, requestHash, stored -> {
             if (stored.getStatusCode() != null
                     && stored.getStatusCode() == HttpStatus.SERVICE_UNAVAILABLE.value()
-                    && payment.getStatus() == PaymentModel.PaymentStatus.CAPTURED) {
+                    && canApply(payment, PaymentEvent.REFUND)) {
                 return attemptBankRefund(payment, resolvedIdempotencyKey, requestHash);
             }
             return storedIdempotencyResponse(stored);
@@ -392,7 +402,7 @@ public class PaymentControlller {
             return replay;
         }
 
-        if (payment.getStatus() != PaymentModel.PaymentStatus.CAPTURED) {
+        if (!canApply(payment, PaymentEvent.REFUND)) {
             return ResponseEntity.status(HttpStatus.CONFLICT)
                     .body("Payment " + paymentReference + " is not captured (status: " + payment.getStatus() + ")");
         }
@@ -404,6 +414,8 @@ public class PaymentControlller {
             PaymentModel payment,
             String idempotencyKey,
             String requestHash) {
+
+        nextState(payment, PaymentEvent.CAPTURE);
 
         BankCaptureRequest bankRequest = new BankCaptureRequest(
                 payment.getAuthorizationId(),
@@ -457,6 +469,8 @@ public class PaymentControlller {
             String idempotencyKey,
             String requestHash) {
 
+        nextState(payment, PaymentEvent.VOID);
+
         BankVoidRequest bankRequest = new BankVoidRequest(
                 payment.getAuthorizationId()
         );
@@ -508,6 +522,8 @@ public class PaymentControlller {
             String idempotencyKey,
             String requestHash) {
 
+        nextState(payment, PaymentEvent.REFUND);
+
         BankRefundRequest bankRequest = new BankRefundRequest(
                 payment.getCaptureId(),
                 payment.getAmount()
@@ -540,6 +556,31 @@ public class PaymentControlller {
             saveIdempotencyRecord(idempotencyKey, requestHash, payment.getId(), message, status.value());
             return ResponseEntity.status(status).body(message);
         }
+    }
+
+    private boolean canApply(PaymentModel payment, PaymentEvent event) {
+        try {
+            nextState(payment, event);
+            return true;
+        } catch (InvalidTransitionException e) {
+            return false;
+        }
+    }
+
+    private PaymentState nextState(PaymentModel payment, PaymentEvent event) {
+        PaymentState current = stateOf(payment);
+        try {
+            return paymentStateMachine.next(current, event);
+        } catch (InvalidTransitionException e) {
+            String action = event.name().toLowerCase(Locale.ROOT);
+            throw new InvalidTransitionException(current, event, e.getAllowedEvents(),
+                    "Cannot " + action + " payment " + payment.getId()
+                            + " with status " + payment.getStatus());
+        }
+    }
+
+    private PaymentState stateOf(PaymentModel payment) {
+        return PaymentState.valueOf(payment.getStatus().name());
     }
 
     private String computeCaptureRequestHash(PaymentModel payment) {

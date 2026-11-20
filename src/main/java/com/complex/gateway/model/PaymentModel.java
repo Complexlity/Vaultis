@@ -3,7 +3,13 @@ package com.complex.gateway.model;
 import java.time.Instant;
 import java.time.ZoneOffset;
 import java.time.format.DateTimeFormatter;
+import java.util.Locale;
 import java.util.UUID;
+
+import com.complex.gateway.statemachine.InvalidTransitionException;
+import com.complex.gateway.statemachine.PaymentEvent;
+import com.complex.gateway.statemachine.PaymentState;
+import com.complex.gateway.statemachine.PaymentStateMachine;
 
 import jakarta.persistence.Column;
 import jakarta.persistence.Entity;
@@ -24,6 +30,8 @@ import jakarta.persistence.Version;
         @Index(name = "idx_payment_customer", columnList = "customerId")
     })
     public class PaymentModel {
+        private static final PaymentStateMachine STATE_MACHINE = new PaymentStateMachine();
+
         public enum PaymentStatus {
             PENDING, AUTHORIZED, CAPTURED, REFUNDED, VOIDED, DECLINED
         }
@@ -168,13 +176,9 @@ import jakarta.persistence.Version;
         }
 
         public void authorize(String authorizationId) {
-            if (this.status != PaymentStatus.PENDING) {
-                throw new IllegalStateException(
-                        "Cannot authorize payment " + id + " with status " + this.status
-                );
-            }
+            PaymentStatus nextStatus = nextStatus(PaymentEvent.AUTHORIZE);
             this.authorizationId = authorizationId;
-            this.status = PaymentStatus.AUTHORIZED;
+            this.status = nextStatus;
         }
 
         public void decline() {
@@ -191,13 +195,9 @@ import jakarta.persistence.Version;
          * Sets captureId and transitions to CAPTURED atomically.
          */
         public void capture(String captureId) {
-            if (this.status != PaymentStatus.AUTHORIZED) {
-                throw new IllegalStateException(
-                        "Cannot capture payment " + id + " with status " + this.status
-                );
-            }
+            PaymentStatus nextStatus = nextStatus(PaymentEvent.CAPTURE);
             this.captureId = captureId;
-            this.status = PaymentStatus.CAPTURED;
+            this.status = nextStatus;
         }
 
         /**
@@ -205,24 +205,28 @@ import jakarta.persistence.Version;
          * Sets voidId and transitions to VOIDED atomically.
          */
         public void voidPayment(String voidId) {
-            if (this.status != PaymentStatus.AUTHORIZED) {
-                throw new IllegalStateException(
-                        "Cannot void payment " + id + " with status " + this.status
-                );
-            }
+            PaymentStatus nextStatus = nextStatus(PaymentEvent.VOID);
             this.voidId = voidId;
-            this.status = PaymentStatus.VOIDED;
+            this.status = nextStatus;
         }
 
         public void refund(String refundId) {
-            if (this.status != PaymentStatus.CAPTURED) {
-                throw new IllegalStateException(
-                        "Cannot refund payment " + id + " with status " + this.status
-                );
-            }
+            PaymentStatus nextStatus = nextStatus(PaymentEvent.REFUND);
             this.refundId = refundId;
             this.refundedAt = Instant.now();
-            this.status = PaymentStatus.REFUNDED;
+            this.status = nextStatus;
+        }
+
+        private PaymentStatus nextStatus(PaymentEvent event) {
+            PaymentState current = PaymentState.valueOf(status.name());
+            try {
+                PaymentState next = STATE_MACHINE.next(current, event);
+                return PaymentStatus.valueOf(next.name());
+            } catch (InvalidTransitionException e) {
+                String action = event.name().toLowerCase(Locale.ROOT);
+                throw new InvalidTransitionException(current, event, e.getAllowedEvents(),
+                        "Cannot " + action + " payment " + id + " with status " + status);
+            }
         }
 
         public String getAuthorizationId() {
