@@ -12,6 +12,8 @@ import org.springframework.web.client.HttpServerErrorException;
 import org.springframework.web.client.ResourceAccessException;
 import org.springframework.web.client.RestTemplate;
 
+import java.util.concurrent.ThreadLocalRandom;
+
 @Service
 public class BankClient {
 
@@ -20,7 +22,8 @@ public class BankClient {
     private static final String BANK_CAPTURE_URL = "http://localhost:8787/api/v1/captures";
     private static final String BANK_REFUND_URL = "http://localhost:8787/api/v1/refunds";
     private static final int MAX_RETRIES = 3;
-    private static final long RETRY_DELAY_MILLIS = 1000;
+    private static final long BASE_DELAY_MILLIS = 1000;
+    private static final long MAX_DELAY_MILLIS = 8000;
     private static final int CONNECT_TIMEOUT_MILLIS = 5000;
     private static final int READ_TIMEOUT_MILLIS = 5000;
 
@@ -62,7 +65,7 @@ public class BankClient {
                 if (attempt >= MAX_RETRIES) {
                     throw new BankException("Bank unavailable after " + MAX_RETRIES + " attempts", true);
                 }
-                sleep(RETRY_DELAY_MILLIS);
+                sleep(backoffMillis(attempt));
             }
         }
     }
@@ -96,7 +99,7 @@ public class BankClient {
                 if (attempt >= MAX_RETRIES) {
                     throw new BankException("Bank unavailable after " + MAX_RETRIES + " attempts", true);
                 }
-                sleep(RETRY_DELAY_MILLIS);
+                sleep(backoffMillis(attempt));
             }
         }
     }
@@ -130,7 +133,7 @@ public class BankClient {
                 if (attempt >= MAX_RETRIES) {
                     throw new BankException("Bank unavailable after " + MAX_RETRIES + " attempts", true);
                 }
-                sleep(RETRY_DELAY_MILLIS);
+                sleep(backoffMillis(attempt));
             }
         }
     }
@@ -161,7 +164,7 @@ public class BankClient {
                 if (attempt >= MAX_RETRIES) {
                     throw new BankException("Bank unavailable after " + MAX_RETRIES + " attempts", true);
                 }
-                sleep(RETRY_DELAY_MILLIS);
+                sleep(backoffMillis(attempt));
             }
         }
     }
@@ -173,4 +176,21 @@ public class BankClient {
             Thread.currentThread().interrupt();
         }
     }
+
+    /**
+     * @param attempt the current attempt number (1-based, after a failure)
+     * @return delay in milliseconds to sleep before the next retry
+     */
+    private long backoffMillis(int attempt) {
+      long exponentialDelay = BASE_DELAY_MILLIS * (long) Math.pow(2, attempt - 1);
+    long cappedDelay = Math.min(exponentialDelay, MAX_DELAY_MILLIS);
+   
+    //we use 25% which is often industry standard
+    double jitterFactor = ThreadLocalRandom.current().nextDouble(-0.25, 0.25);
+
+    long finalDelay = (long) (cappedDelay * (1.0 + jitterFactor));
+
+    return Math.max(finalDelay, 0);
+}
+
 }
