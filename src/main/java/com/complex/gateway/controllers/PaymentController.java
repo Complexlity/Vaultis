@@ -58,6 +58,9 @@ public class PaymentController {
     private static final int MAX_PAGE_SIZE = 100;
     private static final int DEFAULT_PAGE_SIZE = 20;
 
+    //used for local testing
+    private static final boolean AUTO_GENERATE_IDEMPOTENCY_KEY = false;
+
     private final PaymentRepository paymentRepository;
     private final IdempotencyRepository idempotencyRepository;
     private final BankClient bankClient;
@@ -80,12 +83,10 @@ public class PaymentController {
             @RequestHeader(value = "Idempotency-Key", required = false) String idempotencyKey) {
         
         //temporary for testing
-        if (idempotencyKey == null || idempotencyKey.isBlank()) {
-            idempotencyKey = generateTempIdempotencyKey();
-        } else {
-            System.out.println("Idem key found...");
-            System.out.println("Idempotency Key: " + idempotencyKey);
-
+        final String resolvedIdempotencyKey = resolveIdempotencyKey(idempotencyKey);
+        if(resolvedIdempotencyKey == null){
+            return ResponseEntity.status(HttpStatus.BAD_REQUEST)
+                    .body("Idempotency-Key header is required");
         }
 
 
@@ -308,9 +309,11 @@ public class PaymentController {
             @RequestHeader(value = "Idempotency-Key", required = false) String idempotencyKey) {
 
         //temp used for testing purposes
-        final String resolvedIdempotencyKey = (idempotencyKey == null || idempotencyKey.isBlank())
-                ? generateTempIdempotencyKey()
-                : idempotencyKey;
+        final String resolvedIdempotencyKey = resolveIdempotencyKey(idempotencyKey);
+        if(resolvedIdempotencyKey == null){
+            return ResponseEntity.status(HttpStatus.BAD_REQUEST)
+                    .body("Idempotency-Key header is required");
+        }
 
         var paymentOpt = paymentRepository.findById(paymentReference);
         if (paymentOpt.isEmpty()) {
@@ -350,9 +353,11 @@ public class PaymentController {
             @PathVariable String paymentReference,
             @RequestHeader(value = "Idempotency-Key", required = false) String idempotencyKey) {
 
-        final String resolvedIdempotencyKey = (idempotencyKey == null || idempotencyKey.isBlank())
-                ? generateTempIdempotencyKey()
-                : idempotencyKey;
+ final String resolvedIdempotencyKey = resolveIdempotencyKey(idempotencyKey);
+        if(resolvedIdempotencyKey == null){
+            return ResponseEntity.status(HttpStatus.BAD_REQUEST)
+                    .body("Idempotency-Key header is required");
+        }
 
         var paymentOpt = paymentRepository.findById(paymentReference);
         if (paymentOpt.isEmpty()) {
@@ -391,10 +396,12 @@ public class PaymentController {
             @PathVariable String paymentReference,
             @RequestHeader(value = "Idempotency-Key", required = false) String idempotencyKey) {
 
-        final String resolvedIdempotencyKey = (idempotencyKey == null || idempotencyKey.isBlank())
-                ? generateTempIdempotencyKey()
-                : idempotencyKey;
-
+        final String resolvedIdempotencyKey = resolveIdempotencyKey(idempotencyKey);
+        if(resolvedIdempotencyKey == null){
+            return ResponseEntity.status(HttpStatus.BAD_REQUEST)
+                    .body("Idempotency-Key header is required");
+        }
+        
         var paymentOpt = paymentRepository.findById(paymentReference);
         if (paymentOpt.isEmpty()) {
             return ResponseEntity.status(HttpStatus.NOT_FOUND)
@@ -633,6 +640,17 @@ public class PaymentController {
         }
     }
 
+    private String resolveIdempotencyKey(String key) {
+        if (key != null && !key.isBlank()) {
+            return key;
+        }
+            if (AUTO_GENERATE_IDEMPOTENCY_KEY) {
+                return generateTempIdempotencyKey();
+            } else {
+                return null;
+            }
+        }
+    
     record CardPaymentRequest(
 
         @Valid @NotNull CardDetails card,
