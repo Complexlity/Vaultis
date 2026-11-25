@@ -53,7 +53,7 @@ import jakarta.validation.constraints.Size;
 
 @RestController 
 @RequestMapping("/api")
-public class PaymentControlller {
+public class PaymentController {
 
     private static final int MAX_PAGE_SIZE = 100;
     private static final int DEFAULT_PAGE_SIZE = 20;
@@ -63,7 +63,7 @@ public class PaymentControlller {
     private final BankClient bankClient;
     private final PaymentStateMachine paymentStateMachine;
 
-    public PaymentControlller(PaymentRepository paymentRepository,
+    public PaymentController(PaymentRepository paymentRepository,
                               IdempotencyRepository idempotencyRepository,
                               BankClient bankClient,
                               PaymentStateMachine paymentStateMachine) {

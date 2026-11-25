@@ -218,20 +218,12 @@ import jakarta.persistence.Version;
             this.status = nextStatus;
         }
 
-        /**
-         * Capture this payment. Can only be called when status is AUTHORIZED.
-         * Sets captureId and transitions to CAPTURED atomically.
-         */
         public void capture(String captureId) {
             PaymentStatus nextStatus = nextStatus(PaymentEvent.CAPTURE);
             this.captureId = captureId;
             this.status = nextStatus;
         }
 
-        /**
-         * Void this payment. Can only be called when status is AUTHORIZED.
-         * Sets voidId and transitions to VOIDED atomically.
-         */
         public void voidPayment(String voidId) {
             PaymentStatus nextStatus = nextStatus(PaymentEvent.VOID);
             this.voidId = voidId;
