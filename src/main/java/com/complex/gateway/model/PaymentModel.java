@@ -110,6 +110,15 @@ import jakarta.persistence.Version;
         @Column(name = "refunded_at")
         private Instant refundedAt;
 
+        @Column(name = "authorized_at")
+        private Instant authorizedAt;
+
+        @Column(name = "captured_at")
+        private Instant capturedAt;
+
+        @Column(name = "voided_at")
+        private Instant voidedAt;
+
         @Version
         private Long version;
 
@@ -210,6 +219,7 @@ import jakarta.persistence.Version;
         public void authorize(String authorizationId) {
             PaymentStatus nextStatus = nextStatus(PaymentEvent.AUTHORIZE);
             this.authorizationId = authorizationId;
+            this.authorizedAt = Instant.now();
             this.status = nextStatus;
         }
 
@@ -221,12 +231,14 @@ import jakarta.persistence.Version;
         public void capture(String captureId) {
             PaymentStatus nextStatus = nextStatus(PaymentEvent.CAPTURE);
             this.captureId = captureId;
+            this.capturedAt = Instant.now();
             this.status = nextStatus;
         }
 
         public void voidPayment(String voidId) {
             PaymentStatus nextStatus = nextStatus(PaymentEvent.VOID);
             this.voidId = voidId;
+            this.voidedAt = Instant.now();
             this.status = nextStatus;
         }
 
