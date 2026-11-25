@@ -43,6 +43,7 @@ import com.complex.gateway.repository.PaymentRepository;
 import com.complex.gateway.statemachine.InvalidTransitionException;
 import com.complex.gateway.statemachine.PaymentEvent;
 import com.complex.gateway.statemachine.PaymentStateMachine;
+import com.complex.gateway.recovery.BankCallTracker;
 
 import jakarta.validation.Valid;
 import jakarta.validation.constraints.Max;
@@ -65,15 +66,18 @@ public class PaymentController {
     private final IdempotencyRepository idempotencyRepository;
     private final BankClient bankClient;
     private final PaymentStateMachine paymentStateMachine;
+    private final BankCallTracker bankCallTracker;
 
     public PaymentController(PaymentRepository paymentRepository,
                               IdempotencyRepository idempotencyRepository,
                               BankClient bankClient,
-                              PaymentStateMachine paymentStateMachine) {
+                              PaymentStateMachine paymentStateMachine,
+                              BankCallTracker bankCallTracker) {
         this.paymentRepository = paymentRepository;
         this.idempotencyRepository = idempotencyRepository;
         this.bankClient = bankClient;
         this.paymentStateMachine = paymentStateMachine;
+        this.bankCallTracker = bankCallTracker;
     }
 
     @PostMapping("/payments")
@@ -149,6 +153,11 @@ public class PaymentController {
             String idempotencyKey,
             String requestHash) {
 
+        // Tag the payment as having a bank call in flight before calling the bank.
+        // Saved immediately so transient bank failures (caught below) commit the
+        // flag with the payment, allowing RecoveryService to retry on startup.
+        bankCallTracker.markInFlight(payment, "AUTHORIZE");
+
         nextState(payment, PaymentEvent.AUTHORIZE);
 
         BankAuthorizationRequest bankRequest = new BankAuthorizationRequest(
@@ -164,7 +173,7 @@ public class PaymentController {
         try {
             BankAuthorizationResponse bankResponse = bankClient.authorize(bankRequest, bankIdempotencyKey);
             payment.authorize(bankResponse.getAuthorizationId());
-            paymentRepository.save(payment);
+            bankCallTracker.clearInFlight(payment);
 
             String response = """
                     {
@@ -178,7 +187,7 @@ public class PaymentController {
 
         } catch (BankException e) {
             if (e.isTransientFailure()) {
-                // Keep payment as PENDING so it can be retried later
+                // Keep bankCallPending=true so startup recovery can retry
                 paymentRepository.save(payment);
 
                 // Store the 503 so the idempotency key is not lost
@@ -191,7 +200,7 @@ public class PaymentController {
             }
 
             payment.decline();
-            paymentRepository.save(payment);
+            bankCallTracker.clearInFlight(payment);
 
             saveIdempotencyRecord(idempotencyKey, requestHash, payment.getId(),
                     "Bank declined authorization: " + e.getMessage(),
@@ -436,6 +445,9 @@ public class PaymentController {
             String idempotencyKey,
             String requestHash) {
 
+        // Tag the payment as having a bank call in flight before calling the bank.
+        bankCallTracker.markInFlight(payment, "CAPTURE");
+
         nextState(payment, PaymentEvent.CAPTURE);
 
         BankCaptureRequest bankRequest = new BankCaptureRequest(
@@ -447,7 +459,7 @@ public class PaymentController {
         try {
             BankCaptureResponse bankResponse = bankClient.capture(bankRequest, bankIdempotencyKey);
             payment.capture(bankResponse.getCaptureId());
-            paymentRepository.save(payment);
+            bankCallTracker.clearInFlight(payment);
 
             String response = """
                     {
@@ -462,7 +474,7 @@ public class PaymentController {
 
         } catch (BankException e) {
             if (e.isTransientFailure()) {
-                // Keep as AUTHORIZED so it can be retried
+                // Keep bankCallPending=true so startup recovery can retry
                 paymentRepository.save(payment);
 
                 saveIdempotencyRecord(idempotencyKey, requestHash, payment.getId(),
@@ -474,7 +486,7 @@ public class PaymentController {
             }
 
             // Permanent failure - keep as AUTHORIZED
-            paymentRepository.save(payment);
+            bankCallTracker.clearInFlight(payment);
 
             saveIdempotencyRecord(idempotencyKey, requestHash, payment.getId(),
                     "Bank declined capture: " + e.getMessage(),
@@ -490,6 +502,9 @@ public class PaymentController {
             String idempotencyKey,
             String requestHash) {
 
+        // Tag the payment as having a bank call in flight before calling the bank.
+        bankCallTracker.markInFlight(payment, "VOID");
+
         nextState(payment, PaymentEvent.VOID);
 
         BankVoidRequest bankRequest = new BankVoidRequest(
@@ -500,7 +515,7 @@ public class PaymentController {
         try {
             BankVoidResponse bankResponse = bankClient.voidAuthorization(bankRequest, bankIdempotencyKey);
             payment.voidPayment(bankResponse.getVoidId());
-            paymentRepository.save(payment);
+            bankCallTracker.clearInFlight(payment);
 
             String response = """
                     {
@@ -515,7 +530,7 @@ public class PaymentController {
 
         } catch (BankException e) {
             if (e.isTransientFailure()) {
-                // Keep as AUTHORIZED so it can be retried
+                // Keep bankCallPending=true so startup recovery can retry
                 paymentRepository.save(payment);
 
                 saveIdempotencyRecord(idempotencyKey, requestHash, payment.getId(),
@@ -527,7 +542,7 @@ public class PaymentController {
             }
 
             // Permanent failure - keep as AUTHORIZED
-            paymentRepository.save(payment);
+            bankCallTracker.clearInFlight(payment);
 
             saveIdempotencyRecord(idempotencyKey, requestHash, payment.getId(),
                     "Bank declined void: " + e.getMessage(),
@@ -543,6 +558,9 @@ public class PaymentController {
             String idempotencyKey,
             String requestHash) {
 
+        // Tag the payment as having a bank call in flight before calling the bank.
+        bankCallTracker.markInFlight(payment, "REFUND");
+
         nextState(payment, PaymentEvent.REFUND);
 
         BankRefundRequest bankRequest = new BankRefundRequest(
@@ -554,7 +572,7 @@ public class PaymentController {
         try {
             BankRefundResponse bankResponse = bankClient.refund(bankRequest, bankIdempotencyKey);
             payment.refund(bankResponse.getRefundId());
-            paymentRepository.save(payment);
+            bankCallTracker.clearInFlight(payment);
 
             String response = """
                     {
@@ -567,15 +585,27 @@ public class PaymentController {
             return ResponseEntity.ok(response);
 
         } catch (BankException e) {
-            HttpStatus status = e.isTransientFailure()
-                    ? HttpStatus.SERVICE_UNAVAILABLE
-                    : HttpStatus.BAD_REQUEST;
-            String message = e.isTransientFailure()
-                    ? "Bank is temporarily unavailable. Please retry later."
-                    : "Bank declined refund: " + e.getMessage();
+            if (e.isTransientFailure()) {
+                // Keep bankCallPending=true so startup recovery can retry
+                paymentRepository.save(payment);
 
-            saveIdempotencyRecord(idempotencyKey, requestHash, payment.getId(), message, status.value());
-            return ResponseEntity.status(status).body(message);
+                saveIdempotencyRecord(idempotencyKey, requestHash, payment.getId(),
+                        "Bank is temporarily unavailable. Please retry later.",
+                        HttpStatus.SERVICE_UNAVAILABLE.value());
+
+                return ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE)
+                        .body("Bank is temporarily unavailable. Please retry later.");
+            }
+
+            // Permanent failure - keep as CAPTURED
+            bankCallTracker.clearInFlight(payment);
+
+            saveIdempotencyRecord(idempotencyKey, requestHash, payment.getId(),
+                    "Bank declined refund: " + e.getMessage(),
+                    HttpStatus.BAD_REQUEST.value());
+
+            return ResponseEntity.status(HttpStatus.BAD_REQUEST)
+                    .body("Bank declined refund: " + e.getMessage());
         }
     }
 

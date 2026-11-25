@@ -119,6 +119,12 @@ import jakarta.persistence.Version;
         @Column(name = "voided_at")
         private Instant voidedAt;
 
+        @Column(name = "bank_call_pending")
+        private boolean bankCallPending = false;
+
+        @Column(name = "bank_call_operation", length = 20)
+        private String bankCallOperation;
+
         @Version
         private Long version;
 
@@ -215,6 +221,7 @@ import jakarta.persistence.Version;
         public Instant getUpdatedAt() {
             return updatedAt;
         }
+        
 
         public void authorize(String authorizationId) {
             PaymentStatus nextStatus = nextStatus(PaymentEvent.AUTHORIZE);
@@ -278,6 +285,53 @@ import jakarta.persistence.Version;
 
         public Instant getRefundedAt() {
             return refundedAt;
+        }
+
+        public void setAuthorizationId(String authorizationId) {
+            this.authorizationId = authorizationId;
+        }
+
+        public void setAuthorizedAt(Instant authorizedAt) {
+            this.authorizedAt = authorizedAt;
+        }
+
+        public void setCaptureId(String captureId) {
+            this.captureId = captureId;
+        }
+
+        public void setCapturedAt(Instant capturedAt) {
+            this.capturedAt = capturedAt;
+        }
+
+        public void setVoidId(String voidId) {
+            this.voidId = voidId;
+        }
+
+        public void setVoidedAt(Instant voidedAt) {
+            this.voidedAt = voidedAt;
+        }
+
+        public void setRefundId(String refundId) {
+            this.refundId = refundId;
+        }
+        public void setRefundedAt(Instant refundedAt) {
+            this.refundedAt = refundedAt;
+        }
+
+        public boolean getBankCallPending() {
+            return bankCallPending;
+        }
+
+        public void setBankCallPending(boolean bankCallPending) {
+            this.bankCallPending = bankCallPending;
+        }
+
+        public String getBankCallOperation() {
+            return bankCallOperation;
+        }
+
+        public void setBankCallOperation(String bankCallOperation) {
+            this.bankCallOperation = bankCallOperation;
         }
 
     }
