@@ -637,7 +637,7 @@ public class PaymentController {
     public record CardDetails(
     @NotBlank String number,
     @Min(1) @Max(12) int expMonth,
-    @Min(2026) int expYear,
+    @Min(2020) int expYear,
     @NotBlank @Size(min = 3, max =3) String cvv
 ) {}
 
