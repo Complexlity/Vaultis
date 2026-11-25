@@ -644,6 +644,293 @@ class PaymentControllerTest {
         assertThat(idempotencyRepository.findById(key).orElseThrow().getStatusCode()).isEqualTo(200);
     }
 
+    @Test
+    void captureAuthorizedPayment_returnsCaptureConfirmationAndPersistsReceipt() throws Exception {
+        bankClient.captureResponse = captureResponse("cap_test_1");
+        PaymentModel payment = authorizedPayment("order-capture-1", 5000);
+
+        mockMvc.perform(post("/api/payments/{id}/capture", payment.getId())
+                        .header("Idempotency-Key", "idem-capture-happy"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.paymentReference").value(payment.getId()))
+                .andExpect(jsonPath("$.captureId").value("cap_test_1"));
+
+        PaymentModel saved = paymentRepository.findById(payment.getId()).orElseThrow();
+        assertThat(saved.getStatus()).isEqualTo(PaymentModel.PaymentStatus.CAPTURED);
+        assertThat(saved.getCaptureId()).isEqualTo("cap_test_1");
+
+        assertThat(bankClient.captureCalls).isEqualTo(1);
+        assertThat(bankClient.lastCaptureRequest.getAuthorizationId())
+                .isEqualTo(payment.getAuthorizationId());
+        assertThat(bankClient.lastCaptureRequest.getAmount()).isEqualTo(5000);
+        assertThat(bankClient.lastCaptureIdempotencyKey).isEqualTo("gw-cap-" + payment.getId());
+    }
+
+    @Test
+    void captureUnknownPayment_returns404() throws Exception {
+        mockMvc.perform(post("/api/payments/pay_missing/capture")
+                        .header("Idempotency-Key", "idem-capture-missing"))
+                .andExpect(status().isNotFound());
+
+        assertThat(bankClient.captureCalls).isZero();
+    }
+
+    @Test
+    void capturePaymentThatIsNotAuthorized_returns409() throws Exception {
+        PaymentModel pending = paymentRepository.save(
+                new PaymentModel("order-capture-pending", "customer-capture", 5000, "1111"));
+        PaymentModel captured = capturedPayment("order-capture-captured", 5000);
+        PaymentModel voided = new PaymentModel("order-capture-voided", "customer-capture", 5000, "1111");
+        voided.authorize("auth_test");
+        voided.voidPayment("void_test");
+        paymentRepository.save(voided);
+        PaymentModel refunded = capturedPayment("order-capture-refunded", 5000);
+        refunded.refund("ref_existing");
+        paymentRepository.save(refunded);
+
+        for (PaymentModel payment : new PaymentModel[] { pending, captured, voided, refunded }) {
+            mockMvc.perform(post("/api/payments/{id}/capture", payment.getId())
+                            .header("Idempotency-Key", "idem-capture-invalid-" + payment.getId()))
+                    .andExpect(status().isConflict());
+        }
+
+        assertThat(bankClient.captureCalls).isZero();
+    }
+
+    @Test
+    void captureIdempotentReplay_returnsStoredResponseWithoutCallingBankAgain() throws Exception {
+        bankClient.captureResponse = captureResponse("cap_test_replay");
+        PaymentModel payment = authorizedPayment("order-capture-replay", 5000);
+        String key = "idem-capture-replay";
+
+        mockMvc.perform(post("/api/payments/{id}/capture", payment.getId())
+                        .header("Idempotency-Key", key))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.captureId").value("cap_test_replay"));
+
+        mockMvc.perform(post("/api/payments/{id}/capture", payment.getId())
+                        .header("Idempotency-Key", key))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.captureId").value("cap_test_replay"));
+
+        assertThat(bankClient.captureCalls).isEqualTo(1);
+        assertThat(paymentRepository.findById(payment.getId()).orElseThrow().getStatus())
+                .isEqualTo(PaymentModel.PaymentStatus.CAPTURED);
+    }
+
+    @Test
+    void captureIdempotencyKeyReusedForDifferentPayment_returns409() throws Exception {
+        bankClient.captureResponse = captureResponse("cap_test_conflict");
+        PaymentModel first = authorizedPayment("order-capture-conflict-1", 5000);
+        PaymentModel second = authorizedPayment("order-capture-conflict-2", 5000);
+        String key = "idem-capture-conflict";
+
+        mockMvc.perform(post("/api/payments/{id}/capture", first.getId())
+                        .header("Idempotency-Key", key))
+                .andExpect(status().isOk());
+
+        mockMvc.perform(post("/api/payments/{id}/capture", second.getId())
+                        .header("Idempotency-Key", key))
+                .andExpect(status().isConflict());
+
+        assertThat(bankClient.captureCalls).isEqualTo(1);
+    }
+
+    @Test
+    void capturePermanentBankFailure_returns400AndKeepsPaymentAuthorized() throws Exception {
+        bankClient.captureFailure = new BankException("insufficient funds", false);
+        PaymentModel payment = authorizedPayment("order-capture-declined", 5000);
+        String key = "idem-capture-declined";
+
+        MvcResult result = mockMvc.perform(post("/api/payments/{id}/capture", payment.getId())
+                        .header("Idempotency-Key", key))
+                .andExpect(status().isBadRequest())
+                .andReturn();
+
+        assertThat(result.getResponse().getContentAsString()).contains("Bank declined capture");
+        assertThat(paymentRepository.findById(payment.getId()).orElseThrow().getStatus())
+                .isEqualTo(PaymentModel.PaymentStatus.AUTHORIZED);
+        assertThat(idempotencyRepository.findById(key).orElseThrow().getStatusCode()).isEqualTo(400);
+
+        mockMvc.perform(post("/api/payments/{id}/capture", payment.getId())
+                        .header("Idempotency-Key", key))
+                .andExpect(status().isBadRequest());
+
+        assertThat(bankClient.captureCalls).isEqualTo(1);
+    }
+
+    @Test
+    void captureTransientBankFailure_returns503AndRetriesOnReplay() throws Exception {
+        bankClient.captureFailure = new BankException("bank unavailable", true);
+        PaymentModel payment = authorizedPayment("order-capture-transient", 5000);
+        String key = "idem-capture-transient";
+
+        mockMvc.perform(post("/api/payments/{id}/capture", payment.getId())
+                        .header("Idempotency-Key", key))
+                .andExpect(status().isServiceUnavailable());
+
+        assertThat(paymentRepository.findById(payment.getId()).orElseThrow().getStatus())
+                .isEqualTo(PaymentModel.PaymentStatus.AUTHORIZED);
+        assertThat(idempotencyRepository.findById(key).orElseThrow().getStatusCode()).isEqualTo(503);
+
+        bankClient.captureFailure = null;
+        bankClient.captureResponse = captureResponse("cap_test_after_retry");
+
+        mockMvc.perform(post("/api/payments/{id}/capture", payment.getId())
+                        .header("Idempotency-Key", key))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.captureId").value("cap_test_after_retry"));
+
+        assertThat(bankClient.captureCalls).isEqualTo(2);
+        PaymentModel saved = paymentRepository.findById(payment.getId()).orElseThrow();
+        assertThat(saved.getStatus()).isEqualTo(PaymentModel.PaymentStatus.CAPTURED);
+        assertThat(saved.getCaptureId()).isEqualTo("cap_test_after_retry");
+        assertThat(idempotencyRepository.findById(key).orElseThrow().getStatusCode()).isEqualTo(200);
+    }
+
+    @Test
+    void voidAuthorizedPayment_returnsVoidConfirmationAndPersistsReceipt() throws Exception {
+        bankClient.voidResponse = voidResponse("void_test_1");
+        PaymentModel payment = authorizedPayment("order-void-1", 5000);
+
+        mockMvc.perform(post("/api/payments/{id}/void", payment.getId())
+                        .header("Idempotency-Key", "idem-void-happy"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.paymentReference").value(payment.getId()))
+                .andExpect(jsonPath("$.voidId").value("void_test_1"));
+
+        PaymentModel saved = paymentRepository.findById(payment.getId()).orElseThrow();
+        assertThat(saved.getStatus()).isEqualTo(PaymentModel.PaymentStatus.VOIDED);
+        assertThat(saved.getVoidId()).isEqualTo("void_test_1");
+
+        assertThat(bankClient.voidCalls).isEqualTo(1);
+        assertThat(bankClient.lastVoidRequest.getAuthorizationId())
+                .isEqualTo(payment.getAuthorizationId());
+        assertThat(bankClient.lastVoidIdempotencyKey).isEqualTo("gw-void-" + payment.getId());
+    }
+
+    @Test
+    void voidUnknownPayment_returns404() throws Exception {
+        mockMvc.perform(post("/api/payments/pay_missing/void")
+                        .header("Idempotency-Key", "idem-void-missing"))
+                .andExpect(status().isNotFound());
+
+        assertThat(bankClient.voidCalls).isZero();
+    }
+
+    @Test
+    void voidPaymentThatIsNotAuthorized_returns409() throws Exception {
+        PaymentModel pending = paymentRepository.save(
+                new PaymentModel("order-void-pending", "customer-void", 5000, "1111"));
+        PaymentModel captured = capturedPayment("order-void-captured", 5000);
+        PaymentModel voided = new PaymentModel("order-void-voided", "customer-void", 5000, "1111");
+        voided.authorize("auth_test");
+        voided.voidPayment("void_test");
+        paymentRepository.save(voided);
+        PaymentModel refunded = capturedPayment("order-void-refunded", 5000);
+        refunded.refund("ref_existing");
+        paymentRepository.save(refunded);
+
+        for (PaymentModel payment : new PaymentModel[] { pending, captured, voided, refunded }) {
+            mockMvc.perform(post("/api/payments/{id}/void", payment.getId())
+                            .header("Idempotency-Key", "idem-void-invalid-" + payment.getId()))
+                    .andExpect(status().isConflict());
+        }
+
+        assertThat(bankClient.voidCalls).isZero();
+    }
+
+    @Test
+    void voidIdempotentReplay_returnsStoredResponseWithoutCallingBankAgain() throws Exception {
+        bankClient.voidResponse = voidResponse("void_test_replay");
+        PaymentModel payment = authorizedPayment("order-void-replay", 5000);
+        String key = "idem-void-replay";
+
+        mockMvc.perform(post("/api/payments/{id}/void", payment.getId())
+                        .header("Idempotency-Key", key))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.voidId").value("void_test_replay"));
+
+        mockMvc.perform(post("/api/payments/{id}/void", payment.getId())
+                        .header("Idempotency-Key", key))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.voidId").value("void_test_replay"));
+
+        assertThat(bankClient.voidCalls).isEqualTo(1);
+        assertThat(paymentRepository.findById(payment.getId()).orElseThrow().getStatus())
+                .isEqualTo(PaymentModel.PaymentStatus.VOIDED);
+    }
+
+    @Test
+    void voidIdempotencyKeyReusedForDifferentPayment_returns409() throws Exception {
+        bankClient.voidResponse = voidResponse("void_test_conflict");
+        PaymentModel first = authorizedPayment("order-void-conflict-1", 5000);
+        PaymentModel second = authorizedPayment("order-void-conflict-2", 5000);
+        String key = "idem-void-conflict";
+
+        mockMvc.perform(post("/api/payments/{id}/void", first.getId())
+                        .header("Idempotency-Key", key))
+                .andExpect(status().isOk());
+
+        mockMvc.perform(post("/api/payments/{id}/void", second.getId())
+                        .header("Idempotency-Key", key))
+                .andExpect(status().isConflict());
+
+        assertThat(bankClient.voidCalls).isEqualTo(1);
+    }
+
+    @Test
+    void voidPermanentBankFailure_returns400AndKeepsPaymentAuthorized() throws Exception {
+        bankClient.voidFailure = new BankException("insufficient funds", false);
+        PaymentModel payment = authorizedPayment("order-void-declined", 5000);
+        String key = "idem-void-declined";
+
+        MvcResult result = mockMvc.perform(post("/api/payments/{id}/void", payment.getId())
+                        .header("Idempotency-Key", key))
+                .andExpect(status().isBadRequest())
+                .andReturn();
+
+        assertThat(result.getResponse().getContentAsString()).contains("Bank declined void");
+        assertThat(paymentRepository.findById(payment.getId()).orElseThrow().getStatus())
+                .isEqualTo(PaymentModel.PaymentStatus.AUTHORIZED);
+        assertThat(idempotencyRepository.findById(key).orElseThrow().getStatusCode()).isEqualTo(400);
+
+        mockMvc.perform(post("/api/payments/{id}/void", payment.getId())
+                        .header("Idempotency-Key", key))
+                .andExpect(status().isBadRequest());
+
+        assertThat(bankClient.voidCalls).isEqualTo(1);
+    }
+
+    @Test
+    void voidTransientBankFailure_returns503AndRetriesOnReplay() throws Exception {
+        bankClient.voidFailure = new BankException("bank unavailable", true);
+        PaymentModel payment = authorizedPayment("order-void-transient", 5000);
+        String key = "idem-void-transient";
+
+        mockMvc.perform(post("/api/payments/{id}/void", payment.getId())
+                        .header("Idempotency-Key", key))
+                .andExpect(status().isServiceUnavailable());
+
+        assertThat(paymentRepository.findById(payment.getId()).orElseThrow().getStatus())
+                .isEqualTo(PaymentModel.PaymentStatus.AUTHORIZED);
+        assertThat(idempotencyRepository.findById(key).orElseThrow().getStatusCode()).isEqualTo(503);
+
+        bankClient.voidFailure = null;
+        bankClient.voidResponse = voidResponse("void_test_after_retry");
+
+        mockMvc.perform(post("/api/payments/{id}/void", payment.getId())
+                        .header("Idempotency-Key", key))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.voidId").value("void_test_after_retry"));
+
+        assertThat(bankClient.voidCalls).isEqualTo(2);
+        PaymentModel saved = paymentRepository.findById(payment.getId()).orElseThrow();
+        assertThat(saved.getStatus()).isEqualTo(PaymentModel.PaymentStatus.VOIDED);
+        assertThat(saved.getVoidId()).isEqualTo("void_test_after_retry");
+        assertThat(idempotencyRepository.findById(key).orElseThrow().getStatusCode()).isEqualTo(200);
+    }
+
     private void bankUp() {
         bankClient.authorizeFailure = null;
         BankAuthorizationResponse response = new BankAuthorizationResponse();
@@ -673,6 +960,32 @@ class PaymentControllerTest {
         response.setAmount(5000);
         response.setCurrency("USD");
         response.setRefundedAt("2026-11-20T00:00:00Z");
+        return response;
+    }
+
+    private PaymentModel authorizedPayment(String orderId, long amount) {
+        PaymentModel payment = new PaymentModel(orderId, "customer-capture", amount, "1111");
+        payment.authorize("auth_test_" + orderId);
+        return paymentRepository.save(payment);
+    }
+
+    private BankCaptureResponse captureResponse(String captureId) {
+        BankCaptureResponse response = new BankCaptureResponse();
+        response.setCaptureId(captureId);
+        response.setAuthorizationId("auth_test");
+        response.setStatus("captured");
+        response.setAmount(5000);
+        response.setCurrency("USD");
+        response.setCapturedAt("2026-11-20T00:00:00Z");
+        return response;
+    }
+
+    private BankVoidResponse voidResponse(String voidId) {
+        BankVoidResponse response = new BankVoidResponse();
+        response.setVoidId(voidId);
+        response.setAuthorizationId("auth_test");
+        response.setStatus("voided");
+        response.setVoidedAt("2026-11-20T00:00:00Z");
         return response;
     }
 

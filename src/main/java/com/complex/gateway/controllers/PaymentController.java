@@ -308,9 +308,9 @@ public class PaymentController {
             @RequestHeader(value = "Idempotency-Key", required = false) String idempotencyKey) {
 
         //temp used for testing purposes
-        if (idempotencyKey == null || idempotencyKey.isBlank()) {
-            idempotencyKey = generateTempIdempotencyKey();
-        }
+        final String resolvedIdempotencyKey = (idempotencyKey == null || idempotencyKey.isBlank())
+                ? generateTempIdempotencyKey()
+                : idempotencyKey;
 
         var paymentOpt = paymentRepository.findById(paymentReference);
         if (paymentOpt.isEmpty()) {
@@ -320,20 +320,28 @@ public class PaymentController {
 
         PaymentModel payment = paymentOpt.get();
 
+        String requestHash = computeCaptureRequestHash(payment);
+
+        
+        ResponseEntity<String> replay = handleIdempotencyReplay(
+                resolvedIdempotencyKey, requestHash, stored -> {
+                    if (stored.getStatusCode() != null
+                            && stored.getStatusCode() == HttpStatus.SERVICE_UNAVAILABLE.value()
+                            && canApply(payment, PaymentEvent.CAPTURE)) {
+                        return attemptBankCapture(payment, resolvedIdempotencyKey, requestHash);
+                    }
+                    return storedIdempotencyResponse(stored);
+                });
+        if (replay != null) {
+            return replay;
+        }
+
         if (!canApply(payment, PaymentEvent.CAPTURE)) {
             return ResponseEntity.status(HttpStatus.CONFLICT)
                     .body("Payment " + paymentReference + " is not authorized (status: " + payment.getStatus() + ")");
         }
 
-        String requestHash = computeCaptureRequestHash(payment);
-
-        ResponseEntity<String> replay = handleIdempotencyReplay(
-                idempotencyKey, requestHash, this::storedIdempotencyResponse);
-        if (replay != null) {
-            return replay;
-        }
-
-        return attemptBankCapture(payment, idempotencyKey, requestHash);
+        return attemptBankCapture(payment, resolvedIdempotencyKey, requestHash);
     }
 
     @PostMapping("/payments/{paymentReference}/void")
@@ -342,9 +350,9 @@ public class PaymentController {
             @PathVariable String paymentReference,
             @RequestHeader(value = "Idempotency-Key", required = false) String idempotencyKey) {
 
-        if (idempotencyKey == null || idempotencyKey.isBlank()) {
-            idempotencyKey = generateTempIdempotencyKey();
-        }
+        final String resolvedIdempotencyKey = (idempotencyKey == null || idempotencyKey.isBlank())
+                ? generateTempIdempotencyKey()
+                : idempotencyKey;
 
         var paymentOpt = paymentRepository.findById(paymentReference);
         if (paymentOpt.isEmpty()) {
@@ -354,20 +362,27 @@ public class PaymentController {
 
         PaymentModel payment = paymentOpt.get();
 
+        String requestHash = computeVoidRequestHash(payment);
+
+        ResponseEntity<String> replay = handleIdempotencyReplay(
+                resolvedIdempotencyKey, requestHash, stored -> {
+                    if (stored.getStatusCode() != null
+                            && stored.getStatusCode() == HttpStatus.SERVICE_UNAVAILABLE.value()
+                            && canApply(payment, PaymentEvent.VOID)) {
+                        return attemptBankVoid(payment, resolvedIdempotencyKey, requestHash);
+                    }
+                    return storedIdempotencyResponse(stored);
+                });
+        if (replay != null) {
+            return replay;
+        }
+
         if (!canApply(payment, PaymentEvent.VOID)) {
             return ResponseEntity.status(HttpStatus.CONFLICT)
                     .body("Payment " + paymentReference + " is not authorized (status: " + payment.getStatus() + ")");
         }
 
-        String requestHash = computeVoidRequestHash(payment);
-
-        ResponseEntity<String> replay = handleIdempotencyReplay(
-                idempotencyKey, requestHash, this::storedIdempotencyResponse);
-        if (replay != null) {
-            return replay;
-        }
-
-        return attemptBankVoid(payment, idempotencyKey, requestHash);
+        return attemptBankVoid(payment, resolvedIdempotencyKey, requestHash);
     }
 
     @PostMapping("/payments/{paymentReference}/refund")
