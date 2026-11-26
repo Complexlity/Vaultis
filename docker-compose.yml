@@ -1,0 +1,88 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: mockbank-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+      POSTGRES_DB: mockbank
+      PGDATA: /var/lib/postgresql/data/pgdata
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    networks:
+      - app-network
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d mockbank"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+
+  bank-api:
+    build:
+      context: ./bank
+      dockerfile: docker/bank-api/Dockerfile
+    container_name: mockbank-api
+    restart: unless-stopped
+    entrypoint: ["/docker-entrypoint.sh", "air", "-c", ".air.toml"]
+    environment:
+      DB_HOST: postgres
+      DB_PORT: 5432
+      DB_USER: postgres
+      DB_PASSWORD: postgres
+      DB_NAME: mockbank
+      DB_SSLMODE: disable
+      PORT: 8080
+      FAILURE_RATE: 0.05
+      MIN_LATENCY_MS: 100
+      MAX_LATENCY_MS: 2000
+      AUTH_EXPIRY_HOURS: 168
+      LOG_LEVEL: debug
+    ports:
+      - "8787:8080"
+    volumes:
+      - ./bank:/app
+      - air_tmp:/app/tmp
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks:
+      - app-network
+    healthcheck:
+      test: ["CMD", "wget", "--no-verbose", "--tries=1", "--spider", "http://localhost:8080/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 40s
+
+  gateway:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: payment-gateway
+    restart: unless-stopped
+    environment:
+      - BANK_URL=http://bank-api:8080
+      - recovery.enabled=false
+      - spring.datasource.url=jdbc:sqlite:/app/data/payments.db
+    ports:
+      - "8080:8080"
+    volumes:
+      - gateway-data:/app/data
+    depends_on:
+      bank-api:
+        condition: service_healthy
+    networks:
+      - app-network
+
+networks:
+  app-network:
+    driver: bridge
+
+volumes:
+  postgres_data:
+  air_tmp:
+  gateway-data:

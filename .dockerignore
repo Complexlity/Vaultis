@@ -1,0 +1,17 @@
+target/
+.classpath
+.project
+.settings/
+.git/
+.gitignore
+data/
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+.DS_Store
+.vscode/
+.idea/
+*.iml
+out/
+bin/
