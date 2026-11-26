@@ -1,5 +1,6 @@
 package com.complex.gateway.bank;
 
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.http.HttpEntity;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpMethod;
@@ -17,23 +18,25 @@ import java.util.concurrent.ThreadLocalRandom;
 @Service
 public class BankClient {
 
-    private static final String BANK_AUTH_URL = "http://localhost:8787/api/v1/authorizations";
-    private static final String BANK_VOID_URL = "http://localhost:8787/api/v1/voids";
-    private static final String BANK_CAPTURE_URL = "http://localhost:8787/api/v1/captures";
-    private static final String BANK_REFUND_URL = "http://localhost:8787/api/v1/refunds";
+    private static final String BANK_AUTH_PATH = "/api/v1/authorizations";
+    private static final String BANK_VOID_PATH = "/api/v1/voids";
+    private static final String BANK_CAPTURE_PATH = "/api/v1/captures";
+    private static final String BANK_REFUND_PATH = "/api/v1/refunds";
     private static final int MAX_RETRIES = 3;
     private static final long BASE_DELAY_MILLIS = 1000;
     private static final long MAX_DELAY_MILLIS = 8000;
     private static final int CONNECT_TIMEOUT_MILLIS = 5000;
     private static final int READ_TIMEOUT_MILLIS = 5000;
 
+    private final String bankBaseUrl;
     private final RestTemplate restTemplate;
 
-    public BankClient() {
+    public BankClient(@Value("${bank.url:http://localhost:8787}") String bankBaseUrl) {
         SimpleClientHttpRequestFactory factory = new SimpleClientHttpRequestFactory();
         factory.setConnectTimeout(CONNECT_TIMEOUT_MILLIS);
         factory.setReadTimeout(READ_TIMEOUT_MILLIS);
         this.restTemplate = new RestTemplate(factory);
+        this.bankBaseUrl = bankBaseUrl.endsWith("/") ? bankBaseUrl.substring(0, bankBaseUrl.length() - 1) : bankBaseUrl;
     }
 
     public BankAuthorizationResponse authorize(BankAuthorizationRequest request, String idempotencyKey) {
@@ -49,7 +52,7 @@ public class BankClient {
                 HttpEntity<BankAuthorizationRequest> entity = new HttpEntity<>(request, headers);
 
                 return restTemplate.exchange(
-                        BANK_AUTH_URL,
+                        bankBaseUrl + BANK_AUTH_PATH,
                         HttpMethod.POST,
                         entity,
                         BankAuthorizationResponse.class
@@ -83,7 +86,7 @@ public class BankClient {
                 HttpEntity<BankCaptureRequest> entity = new HttpEntity<>(request, headers);
 
                 return restTemplate.exchange(
-                        BANK_CAPTURE_URL,
+                        bankBaseUrl + BANK_CAPTURE_PATH,
                         HttpMethod.POST,
                         entity,
                         BankCaptureResponse.class
@@ -117,7 +120,7 @@ public class BankClient {
                 HttpEntity<BankVoidRequest> entity = new HttpEntity<>(request, headers);
 
                 return restTemplate.exchange(
-                        BANK_VOID_URL,
+                        bankBaseUrl + BANK_VOID_PATH,
                         HttpMethod.POST,
                         entity,
                         BankVoidResponse.class
@@ -151,7 +154,7 @@ public class BankClient {
                 HttpEntity<BankRefundRequest> entity = new HttpEntity<>(request, headers);
 
                 return restTemplate.exchange(
-                        BANK_REFUND_URL,
+                        bankBaseUrl + BANK_REFUND_PATH,
                         HttpMethod.POST,
                         entity,
                         BankRefundResponse.class

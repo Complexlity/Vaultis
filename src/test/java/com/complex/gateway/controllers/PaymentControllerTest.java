@@ -1001,6 +1001,10 @@ class PaymentControllerTest {
 
     static class FakeBankClient extends BankClient {
 
+        public FakeBankClient() {
+            super("http://localhost:8787");
+        }
+
         // Authorize
         private BankAuthorizationResponse authorizeResponse;
         private BankException authorizeFailure;
