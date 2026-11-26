@@ -32,7 +32,7 @@ build/
 
 ### VS Code ###
 .vscode/
-README.md
+READMEE.md
 server.log
 *.db
 /data 
