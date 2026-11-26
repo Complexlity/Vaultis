@@ -15,6 +15,7 @@ import org.springframework.data.domain.Sort;
 import org.springframework.data.web.PageableDefault;
 import org.springframework.data.web.SortDefault;
 import org.springframework.http.HttpStatus;
+import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.web.bind.annotation.GetMapping;
@@ -35,6 +36,7 @@ import com.complex.gateway.bank.BankRefundRequest;
 import com.complex.gateway.bank.BankRefundResponse;
 import com.complex.gateway.bank.BankVoidRequest;
 import com.complex.gateway.bank.BankVoidResponse;
+import com.complex.gateway.error.ApiError;
 import com.complex.gateway.model.IdempotencyModel;
 import com.complex.gateway.model.PaymentModel;
 import com.complex.gateway.repository.IdempotencyRepository;
@@ -42,6 +44,16 @@ import com.complex.gateway.repository.PaymentRepository;
 import com.complex.gateway.statemachine.PaymentEvent;
 import com.complex.gateway.statemachine.PaymentStateMachine;
 import com.complex.gateway.recovery.BankCallTracker;
+
+import io.swagger.v3.oas.annotations.Operation;
+import io.swagger.v3.oas.annotations.Parameter;
+import io.swagger.v3.oas.annotations.media.ArraySchema;
+import io.swagger.v3.oas.annotations.media.Content;
+import io.swagger.v3.oas.annotations.media.Schema;
+import io.swagger.v3.oas.annotations.responses.ApiResponse;
+import io.swagger.v3.oas.annotations.responses.ApiResponses;
+import io.swagger.v3.oas.annotations.tags.Tag;
+import org.springdoc.core.annotations.ParameterObject;
 
 import jakarta.validation.Valid;
 import jakarta.validation.constraints.Max;
@@ -52,6 +64,7 @@ import jakarta.validation.constraints.Size;
 
 @RestController 
 @RequestMapping("/api")
+@Tag(name = "Payments", description = "Payment lifecycle operations")
 public class PaymentController {
 
     private static final int MAX_PAGE_SIZE = 100;
@@ -80,8 +93,29 @@ public class PaymentController {
 
     @PostMapping("/payments")
     @Transactional
+    @Operation(
+            summary = "Authorize a payment",
+            description = "Creates a payment receipt and asks the bank to authorize the card. Amounts are in cents. "
+                    + "Supply an Idempotency-Key to safely retry the request."
+    )
+    @ApiResponses({
+            @ApiResponse(responseCode = "200", description = "Payment authorized",
+                    content = @Content(mediaType = "application/json",
+                            schema = @Schema(implementation = CreatePaymentResponse.class))),
+            @ApiResponse(responseCode = "400", description = "Invalid request, missing idempotency key, or bank decline",
+                    content = {
+                            @Content(mediaType = "application/json", schema = @Schema(implementation = ApiError.class)),
+                            @Content(mediaType = "text/plain", schema = @Schema(type = "string"))
+                    }),
+            @ApiResponse(responseCode = "409", description = "Idempotency key conflict or order already has a payment",
+                    content = @Content(mediaType = "text/plain", schema = @Schema(type = "string"))),
+            @ApiResponse(responseCode = "503", description = "Bank unavailable; retry with the same idempotency key",
+                    content = @Content(mediaType = "text/plain", schema = @Schema(type = "string")))
+    })
     public ResponseEntity<String> postPayments(
             @Valid @RequestBody CardPaymentRequest request,
+            @Parameter(description = "Unique key used to safely retry this operation", required = true,
+                    schema = @Schema(example = "order-123-authorize"))
             @RequestHeader(value = "Idempotency-Key", required = false) String idempotencyKey) {
         
         //temporary for testing
@@ -179,7 +213,7 @@ public class PaymentController {
 
             saveIdempotencyRecord(idempotencyKey, requestHash, payment.getId(), response, HttpStatus.OK.value());
 
-            return ResponseEntity.ok(response);
+            return jsonResponse(response);
 
         } catch (BankException e) {
             if (e.isTransientFailure()) {
@@ -244,17 +278,40 @@ public class PaymentController {
 
     private ResponseEntity<String> storedIdempotencyResponse(IdempotencyModel stored) {
         int statusCode = stored.getStatusCode() != null ? stored.getStatusCode() : 200;
-        return ResponseEntity.status(statusCode).body(stored.getResponseBody());
+        return ResponseEntity.status(statusCode)
+                .contentType(statusCode == HttpStatus.OK.value()
+                        ? MediaType.APPLICATION_JSON
+                        : MediaType.TEXT_PLAIN)
+                .body(stored.getResponseBody());
+    }
+
+    private ResponseEntity<String> jsonResponse(String body) {
+        return ResponseEntity.ok()
+                .contentType(MediaType.APPLICATION_JSON)
+                .body(body);
     }
     
     @GetMapping("/payments")
+    @Operation(summary = "List payment receipts", description = "Returns all payment receipts.")
+    @ApiResponse(responseCode = "200", description = "Payment receipts",
+            content = @Content(mediaType = "application/json",
+                    array = @ArraySchema(schema = @Schema(implementation = PaymentModel.class))))
     public ResponseEntity<Iterable<PaymentModel>> getAllPayments() {
         Iterable<PaymentModel> payments = paymentRepository.findAll();
         return ResponseEntity.<Iterable<PaymentModel>>ok(payments);
     }
 
     @GetMapping("/payments/{orderId}")
-    public ResponseEntity<?> getPaymentByOrderId(@PathVariable String orderId) {
+    @Operation(summary = "Get payment by order", description = "Returns the payment receipt associated with an order ID.")
+    @ApiResponses({
+            @ApiResponse(responseCode = "200", description = "Payment receipt",
+                    content = @Content(mediaType = "application/json", schema = @Schema(implementation = PaymentModel.class))),
+            @ApiResponse(responseCode = "404", description = "No payment exists for this order",
+                    content = @Content(mediaType = "text/plain", schema = @Schema(type = "string")))
+    })
+    public ResponseEntity<?> getPaymentByOrderId(
+            @Parameter(description = "Order identifier", example = "order-123")
+            @PathVariable String orderId) {
         var payment = paymentRepository.findByOrderId(orderId);
         if (payment.isEmpty()) {
             return ResponseEntity.status(HttpStatus.NOT_FOUND)
@@ -265,13 +322,19 @@ public class PaymentController {
     }
 
     @GetMapping("/payments/customer/{customerId}")
+    @Operation(summary = "List customer payments",
+            description = "Returns a page of payment receipts for the customer. Page size defaults to 20 and is capped at 100.")
+    @ApiResponse(responseCode = "200", description = "Paged payment history",
+            content = @Content(mediaType = "application/json",
+                    schema = @Schema(implementation = PaymentHistoryPage.class)))
     public ResponseEntity<?> getPaymentsByCustomerId(
+            @Parameter(description = "Customer identifier", example = "customer-456")
             @PathVariable String customerId,
             @PageableDefault(size = DEFAULT_PAGE_SIZE)
             @SortDefault.SortDefaults({
                     @SortDefault(sort = "createdAt", direction = Sort.Direction.DESC),
                     @SortDefault(sort = "id", direction = Sort.Direction.ASC)
-            }) Pageable pageable) {
+            }) @ParameterObject Pageable pageable) {
 
         //default max page size if it's greater than 100;
         if (pageable.getPageSize() > MAX_PAGE_SIZE) {
@@ -297,20 +360,46 @@ public class PaymentController {
         return ResponseEntity.ok(response);
     }
 
-    private record PaymentHistoryPage(
+    @Schema(description = "A page of payment receipts and pagination information")
+    public record PaymentHistoryPage(
+            @Schema(description = "Payment receipts in this page")
             List<PaymentModel> payments,
+            @Schema(description = "Zero-based page number")
             int page,
+            @Schema(description = "Number of receipts returned")
             int size,
+            @Schema(description = "Zero-based index of the first receipt")
             long offset,
+            @Schema(description = "Total number of matching receipts")
             long totalItems,
+            @Schema(description = "Total number of pages")
             int totalPages,
+            @Schema(description = "Whether another page is available")
             boolean hasNext) {
     }
 
     @PostMapping("/payments/{paymentReference}/capture")
     @Transactional
+    @Operation(summary = "Capture an authorized payment",
+            description = "Captures the full amount of a payment currently in AUTHORIZED state.")
+    @ApiResponses({
+            @ApiResponse(responseCode = "200", description = "Payment captured",
+                    content = @Content(mediaType = "application/json",
+                            schema = @Schema(implementation = CapturePaymentResponse.class))),
+            @ApiResponse(responseCode = "400", description = "Missing idempotency key or bank declined the capture",
+                    content = @Content(mediaType = "text/plain", schema = @Schema(type = "string"))),
+            @ApiResponse(responseCode = "404", description = "Payment reference not found",
+                    content = @Content(mediaType = "text/plain", schema = @Schema(type = "string"))),
+            @ApiResponse(responseCode = "409", description = "Payment is not in AUTHORIZED state",
+                    content = @Content(mediaType = "text/plain", schema = @Schema(type = "string"))),
+            @ApiResponse(responseCode = "503", description = "Bank unavailable; retry with the same idempotency key",
+                    content = @Content(mediaType = "text/plain", schema = @Schema(type = "string")))
+    })
     public ResponseEntity<String> capturePayment(
+            @Parameter(description = "Gateway payment reference", example = "pay_123abc")
             @PathVariable String paymentReference,
+            @Parameter(description = "Unique key used to safely retry this operation", required = true,
+                    schema = @Schema(example = "payment-123-capture"))
             @RequestHeader(value = "Idempotency-Key", required = false) String idempotencyKey) {
 
         //temp used for testing purposes
@@ -354,8 +443,26 @@ public class PaymentController {
 
     @PostMapping("/payments/{paymentReference}/void")
     @Transactional
+    @Operation(summary = "Void an authorized payment",
+            description = "Voids the authorization and releases the hold. The payment must be in AUTHORIZED state.")
+    @ApiResponses({
+            @ApiResponse(responseCode = "200", description = "Payment voided",
+                    content = @Content(mediaType = "application/json",
+                            schema = @Schema(implementation = VoidPaymentResponse.class))),
+            @ApiResponse(responseCode = "400", description = "Missing idempotency key or bank declined the void",
+                    content = @Content(mediaType = "text/plain", schema = @Schema(type = "string"))),
+            @ApiResponse(responseCode = "404", description = "Payment reference not found",
+                    content = @Content(mediaType = "text/plain", schema = @Schema(type = "string"))),
+            @ApiResponse(responseCode = "409", description = "Payment is not in AUTHORIZED state",
+                    content = @Content(mediaType = "text/plain", schema = @Schema(type = "string"))),
+            @ApiResponse(responseCode = "503", description = "Bank unavailable; retry with the same idempotency key",
+                    content = @Content(mediaType = "text/plain", schema = @Schema(type = "string")))
+    })
     public ResponseEntity<String> voidPayment(
+            @Parameter(description = "Gateway payment reference", example = "pay_123abc")
             @PathVariable String paymentReference,
+            @Parameter(description = "Unique key used to safely retry this operation", required = true,
+                    schema = @Schema(example = "payment-123-void"))
             @RequestHeader(value = "Idempotency-Key", required = false) String idempotencyKey) {
 
  final String resolvedIdempotencyKey = resolveIdempotencyKey(idempotencyKey);
@@ -397,8 +504,26 @@ public class PaymentController {
 
     @PostMapping("/payments/{paymentReference}/refund")
     @Transactional
+    @Operation(summary = "Refund a captured payment",
+            description = "Refunds the full amount of a payment currently in CAPTURED state.")
+    @ApiResponses({
+            @ApiResponse(responseCode = "200", description = "Payment refunded",
+                    content = @Content(mediaType = "application/json",
+                            schema = @Schema(implementation = RefundPaymentResponse.class))),
+            @ApiResponse(responseCode = "400", description = "Missing idempotency key or bank declined the refund",
+                    content = @Content(mediaType = "text/plain", schema = @Schema(type = "string"))),
+            @ApiResponse(responseCode = "404", description = "Payment reference not found",
+                    content = @Content(mediaType = "text/plain", schema = @Schema(type = "string"))),
+            @ApiResponse(responseCode = "409", description = "Payment is not in CAPTURED state",
+                    content = @Content(mediaType = "text/plain", schema = @Schema(type = "string"))),
+            @ApiResponse(responseCode = "503", description = "Bank unavailable; retry with the same idempotency key",
+                    content = @Content(mediaType = "text/plain", schema = @Schema(type = "string")))
+    })
     public ResponseEntity<String> refundPayment(
+            @Parameter(description = "Gateway payment reference", example = "pay_123abc")
             @PathVariable String paymentReference,
+            @Parameter(description = "Unique key used to safely retry this operation", required = true,
+                    schema = @Schema(example = "payment-123-refund"))
             @RequestHeader(value = "Idempotency-Key", required = false) String idempotencyKey) {
 
         final String resolvedIdempotencyKey = resolveIdempotencyKey(idempotencyKey);
@@ -466,7 +591,7 @@ public class PaymentController {
 
             saveIdempotencyRecord(idempotencyKey, requestHash, payment.getId(), response, HttpStatus.OK.value());
 
-            return ResponseEntity.ok(response);
+            return jsonResponse(response);
 
         } catch (BankException e) {
             if (e.isTransientFailure()) {
@@ -522,7 +647,7 @@ public class PaymentController {
 
             saveIdempotencyRecord(idempotencyKey, requestHash, payment.getId(), response, HttpStatus.OK.value());
 
-            return ResponseEntity.ok(response);
+            return jsonResponse(response);
 
         } catch (BankException e) {
             if (e.isTransientFailure()) {
@@ -578,7 +703,8 @@ public class PaymentController {
                     """.formatted(payment.getId(), bankResponse.getRefundId());
 
             saveIdempotencyRecord(idempotencyKey, requestHash, payment.getId(), response, HttpStatus.OK.value());
-            return ResponseEntity.ok(response);
+
+            return jsonResponse(response);
 
         } catch (BankException e) {
             if (e.isTransientFailure()) {
@@ -652,28 +778,64 @@ public class PaymentController {
             }
         }
     
-    record CardPaymentRequest(
+    @Schema(description = "Card and order data used to create a payment authorization")
+    public record CardPaymentRequest(
 
+        @Schema(description = "Card details; the full card number is not stored by the gateway")
         @Valid @NotNull CardDetails card,
 
+        @Schema(description = "Amount in US cents", example = "5000")
         @NotNull (message = "Payment amount is required")
         Integer amount,
 
+        @Schema(description = "Unique order identifier", example = "order-123")
         @NotBlank(message = "order Id is required")
         String orderId,
 
+        @Schema(description = "Customer identifier", example = "customer-456")
         @NotBlank (message = "customerId is missing")
         String customerId
 
     ) {}
 
     //Only visa is support hence cvv size only 3 (Amex is unsupported and uses 4)
+    @Schema(description = "Payment card details")
     public record CardDetails(
+    @Schema(description = "Primary account number", example = "4111111111111111")
     @NotBlank String number,
+    @Schema(description = "Card expiry month", example = "12", minimum = "1", maximum = "12")
     @Min(1) @Max(12) int expMonth,
+    @Schema(description = "Four-digit card expiry year", example = "2030", minimum = "2020")
     @Min(2020) int expYear,
+    @Schema(description = "Three-digit card security code", example = "123", minLength = 3, maxLength = 3)
     @NotBlank @Size(min = 3, max =3) String cvv
 ) {}
+
+    @Schema(description = "Payment reference returned after authorization")
+    public record CreatePaymentResponse(
+            @Schema(description = "Gateway-generated payment reference", example = "pay_123abc")
+            String paymentReference) {}
+
+    @Schema(description = "Confirmation that a payment was captured")
+    public record CapturePaymentResponse(
+            @Schema(description = "Gateway payment reference", example = "pay_123abc")
+            String paymentReference,
+            @Schema(description = "Bank capture reference", example = "cap_456def")
+            String captureId) {}
+
+    @Schema(description = "Confirmation that an authorization was voided")
+    public record VoidPaymentResponse(
+            @Schema(description = "Gateway payment reference", example = "pay_123abc")
+            String paymentReference,
+            @Schema(description = "Bank void reference", example = "void_456def")
+            String voidId) {}
+
+    @Schema(description = "Confirmation that a captured payment was refunded")
+    public record RefundPaymentResponse(
+            @Schema(description = "Gateway payment reference", example = "pay_123abc")
+            String paymentReference,
+            @Schema(description = "Bank refund reference", example = "ref_456def")
+            String refundId) {}
 
     // Accept card details, amount, `order_id`, `customer_id`. Return payment reference.
 }

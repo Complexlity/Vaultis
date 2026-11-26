@@ -3,6 +3,7 @@ package com.complex.gateway.controllers;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.content;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
@@ -55,6 +56,23 @@ class PaymentControllerTest {
         bankClient.reset();
     }
 
+    @Test
+    void openApiDocumentsRoutesAndRequestResponseSchemas() throws Exception {
+        mockMvc.perform(get("/v3/api-docs"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.info.title").value("Payment Gateway API"))
+                .andExpect(jsonPath("$.paths['/api/payments'].post.requestBody.content['application/json'].schema").exists())
+                .andExpect(jsonPath("$.paths['/api/payments'].post.responses['200'].content['application/json'].schema").exists())
+                .andExpect(jsonPath("$.paths['/api/payments'].get.responses['200'].content['application/json'].schema").exists())
+                .andExpect(jsonPath("$.paths['/api/payments/{orderId}'].get.responses['200'].content['application/json'].schema").exists())
+                .andExpect(jsonPath("$.paths['/api/payments/customer/{customerId}'].get.responses['200'].content['application/json'].schema").exists())
+                .andExpect(jsonPath("$.paths['/api/payments/{paymentReference}/capture'].post.responses['200'].content['application/json'].schema").exists())
+                .andExpect(jsonPath("$.paths['/api/payments/{paymentReference}/void'].post.responses['200'].content['application/json'].schema").exists())
+                .andExpect(jsonPath("$.paths['/api/payments/{paymentReference}/refund'].post.responses['200'].content['application/json'].schema").exists())
+                .andExpect(jsonPath("$.components.schemas.CardPaymentRequest.properties.amount.description")
+                        .value("Amount in USD"));
+    }
+
     private String happyJson() {
         return """
                 {
@@ -81,6 +99,7 @@ class PaymentControllerTest {
                         .content(json)
                         .header("Idempotency-Key", "idem-key-happy"))
                 .andExpect(status().isOk())
+                .andExpect(content().contentTypeCompatibleWith(MediaType.APPLICATION_JSON))
                 .andReturn();
 
         String body = result.getResponse().getContentAsString();

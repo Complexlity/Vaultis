@@ -24,9 +24,11 @@ import jakarta.persistence.PrePersist;
 import jakarta.persistence.PreUpdate;
 import jakarta.persistence.Table;
 import jakarta.persistence.Version;
+import io.swagger.v3.oas.annotations.media.Schema;
 
     
     
+    @Schema(description = "Payment receipt maintained by the gateway. Amounts are in USD")
     @Entity
     @Table(name = "payments", indexes = {
         @Index(name = "idx_payment_order", columnList = "orderId"),
@@ -35,6 +37,7 @@ import jakarta.persistence.Version;
     public class PaymentModel {
         private static final PaymentStateMachine STATE_MACHINE = new PaymentStateMachine();
 
+        @Schema(description = "Current payment lifecycle state")
         public enum PaymentStatus {
             PENDING,
             AUTHORIZED,
@@ -82,6 +85,7 @@ import jakarta.persistence.Version;
         @Column(nullable = false)
         private String customerId;
 
+        @Schema(description = "Amount in US cents", example = "5000")
         @Column(nullable = false)
         private long amount;
 
@@ -89,6 +93,7 @@ import jakarta.persistence.Version;
         @Column(nullable = false, length = 20)
         private PaymentStatus status;
 
+        @Schema(description = "Last four digits of the card number; the full card number is not stored")
         @Column(nullable = false, length = 4)
         private String cardLast4;
 
